@@ -155,6 +155,8 @@ static double ADNum(id o, NSString *k) {
     NSMutableDictionary<NSString *, NSDictionary *> *_info;
     NSMutableSet<NSString *> *_done;
     NSMutableSet<NSString *> *_doneAlbums;
+    BOOL _progressDirty;
+    NSTimer *_progressTimer;
 }
 + (instancetype)shared {
     static ADStore *s; static dispatch_once_t once;
@@ -184,14 +186,41 @@ static double ADNum(id o, NSString *k) {
     _done = (d6 ? [NSKeyedUnarchiver unarchivedObjectOfClasses:setS fromData:d6 error:nil] : nil) ?: [NSMutableSet set];
     _doneAlbums = (d7 ? [NSKeyedUnarchiver unarchivedObjectOfClasses:setS fromData:d7 error:nil] : nil) ?: [NSMutableSet set];
 }
+- (void)writeObject:(id)obj toFile:(NSString *)name {
+    [[NSKeyedArchiver archivedDataWithRootObject:obj requiringSecureCoding:NO error:nil] writeToFile:[self path:name] atomically:YES];
+}
+// 低频数据（收藏/历史/听完标记）：变更时即时落盘，只写各自的文件
+- (void)saveFavorites { [self writeObject:_fav toFile:@"fav.dat"]; }
+- (void)saveHistory { [self writeObject:_hist toFile:@"hist.dat"]; }
+- (void)saveDone {
+    [self writeObject:_done toFile:@"done.dat"];
+    [self writeObject:_doneAlbums toFile:@"donealbums.dat"];
+}
+// 高频进度数据（pos/last/info）：只写这三个文件
+- (void)saveProgress {
+    _progressDirty = NO;
+    [self writeObject:_pos toFile:@"pos.dat"];
+    [self writeObject:_last toFile:@"last.dat"];
+    [self writeObject:_info toFile:@"info.dat"];
+}
+// 进度防抖：播放中每 0.7s 都会更新进度，合并成最多每 10 秒落盘一次
+- (void)scheduleProgressSave {
+    _progressDirty = YES;
+    if (_progressTimer) return;
+    __weak typeof(self) w = self;
+    _progressTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *timer) {
+        __strong typeof(w) self = w; if (!self) return;
+        self->_progressTimer = nil;
+        if (self->_progressDirty) [self saveProgress];
+    }];
+}
+// 全量强制刷盘（退后台 applicationDidEnterBackground 调 save 时走这里）
 - (void)save {
-    [[NSKeyedArchiver archivedDataWithRootObject:_fav requiringSecureCoding:NO error:nil] writeToFile:[self path:@"fav.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_hist requiringSecureCoding:NO error:nil] writeToFile:[self path:@"hist.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_pos requiringSecureCoding:NO error:nil] writeToFile:[self path:@"pos.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_last requiringSecureCoding:NO error:nil] writeToFile:[self path:@"last.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_info requiringSecureCoding:NO error:nil] writeToFile:[self path:@"info.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_done requiringSecureCoding:NO error:nil] writeToFile:[self path:@"done.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_doneAlbums requiringSecureCoding:NO error:nil] writeToFile:[self path:@"donealbums.dat"] atomically:YES];
+    [_progressTimer invalidate]; _progressTimer = nil;
+    [self saveFavorites];
+    [self saveHistory];
+    [self saveProgress];
+    [self saveDone];
 }
 - (NSArray<ADAlbum *> *)favorites { return _fav; }
 - (NSArray<ADAlbum *> *)history { return _hist; }
@@ -203,7 +232,7 @@ static double ADNum(id o, NSString *k) {
     ADAlbum *hit = nil;
     for (ADAlbum *x in _fav) if ([x.albumId isEqualToString:a.albumId]) { hit = x; break; }
     if (hit) [_fav removeObject:hit]; else [_fav insertObject:a atIndex:0];
-    [self save];
+    [self saveFavorites];
 }
 - (void)touchHistory:(ADAlbum *)a {
     ADAlbum *hit = nil;
@@ -211,7 +240,7 @@ static double ADNum(id o, NSString *k) {
     if (hit) [_hist removeObject:hit];
     [_hist insertObject:a atIndex:0];
     while (_hist.count > 30) [_hist removeLastObject];
-    [self save];
+    [self saveHistory];
 }
 - (double)positionFor:(NSString *)trackId { return trackId ? [_pos[trackId] doubleValue] : 0; }
 - (BOOL)isDone:(NSString *)trackId {
@@ -223,7 +252,7 @@ static double ADNum(id o, NSString *k) {
     if (trackId.length && ![_done containsObject:trackId]) { [_done addObject:trackId]; changed = YES; }
     if (whole && albumId.length && ![_doneAlbums containsObject:albumId]) { [_doneAlbums addObject:albumId]; changed = YES; }
     if (changed) {
-        [self save];
+        [self saveDone];
         [NSNotificationCenter.defaultCenter postNotificationName:@"ADDoneChanged" object:nil];
     }
 }
@@ -232,7 +261,7 @@ static double ADNum(id o, NSString *k) {
     return albumId.length && [_doneAlbums containsObject:albumId];
 }
 
-- (void)setPosition:(double)sec for:(NSString *)trackId { if (trackId) _pos[trackId] = @(sec); [self save]; }
+- (void)setPosition:(double)sec for:(NSString *)trackId { if (trackId) _pos[trackId] = @(sec); [self scheduleProgressSave]; }
 - (NSString *)lastTrackOf:(NSString *)albumId { return albumId ? _last[albumId] : nil; }
 - (NSDictionary *)lastInfoOf:(NSString *)albumId {
     id v = albumId ? _info[albumId] : nil;
@@ -240,11 +269,11 @@ static double ADNum(id o, NSString *k) {
 }
 - (void)setLastInfo:(NSDictionary *)info album:(NSString *)albumId {
     if (albumId && info) _info[albumId] = info;
-    [self save];
+    [self scheduleProgressSave];
 }
 - (void)setLastTrack:(NSString *)trackId album:(NSString *)albumId {
     if (albumId && trackId) _last[albumId] = trackId;
-    [self save];
+    [self scheduleProgressSave];
 }
 @end
 
