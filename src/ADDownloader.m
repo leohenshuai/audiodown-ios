@@ -38,6 +38,7 @@
 @property (nonatomic, copy, readwrite, nullable) NSString *currentTrackId;
 @property (nonatomic, assign, readwrite) double currentWritten, currentExpected;
 @property (nonatomic, strong) NSMutableSet<NSString *> *failedIds;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *resumeMap;   // 暂停/失败留下的断点数据，按 trackId 存，落盘 resume.dat
 @property (nonatomic, assign) NSInteger gen;
 // 切后台时,一集下完到下一集开始之间要联网取地址;用后台任务把这几秒撑住
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
@@ -55,6 +56,7 @@
         d.failedIds = fa ? [NSMutableSet setWithArray:fa] : [NSMutableSet set];
         d.bgTask = UIBackgroundTaskInvalid;
         [d load];
+        [d loadResumeMap];
         // 普通会话。试过后台会话:这个下载地址要带 Cookie/Referer,后台会话下请求头没送达,
         // 服务端回空内容(实测 22 次全是 0 字节)。切后台时靠 beginBackgroundTask 撑住。
         NSURLSessionConfiguration *c = [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -156,6 +158,32 @@
 - (void)save {
     [[NSKeyedArchiver archivedDataWithRootObject:_tasks requiringSecureCoding:NO error:nil] writeToFile:[self listPath] atomically:YES];
 }
+- (NSString *)resumePath {
+    NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return [d stringByAppendingPathComponent:@"resume.dat"];
+}
+- (void)loadResumeMap {
+    NSSet *set = [NSSet setWithObjects:NSMutableDictionary.class, NSDictionary.class, NSString.class, NSData.class, nil];
+    NSData *d = [NSData dataWithContentsOfFile:[self resumePath]];
+    _resumeMap = [(d ? ADUnarchive(d, set) : nil) mutableCopy] ?: [NSMutableDictionary dictionary];
+}
+- (void)saveResumeMap {
+    [[NSKeyedArchiver archivedDataWithRootObject:_resumeMap requiringSecureCoding:NO error:nil] writeToFile:[self resumePath] atomically:YES];
+}
+// 暂停当前下载时留断点：恢复时不用整集重下。断点回调回来时若这一集已被接管/已下完就不存，免得留过期断点
+- (void)captureResumeFor:(NSString *)tid task:(NSURLSessionDownloadTask *)task {
+    if (!task || !tid.length) return;
+    __weak typeof(self) w = self;
+    [task cancelByProducingResumeData:^(NSData *data) {
+        __strong typeof(w) self = w; if (!self) return;
+        if (!data.length) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([self hasLocal:tid] || [self.currentTrackId isEqualToString:tid]) return;
+            self.resumeMap[tid] = data;
+            [self saveResumeMap];
+        });
+    }];
+}
 - (void)notify { [NSNotificationCenter.defaultCenter postNotificationName:@"ADDownloadChanged" object:nil]; }
 
 - (NSArray<ADTask *> *)tasks { return _tasks; }
@@ -251,9 +279,11 @@
             [NSFileManager.defaultManager removeItemAtPath:[self fileFor:x.trackId] error:nil];
             [self.failedIds removeObject:x.trackId];
             [self.retryMap removeObjectForKey:x.trackId];
+            [self.resumeMap removeObjectForKey:x.trackId];
         } else [keep addObject:x];
     }
     [self saveFailed];
+    [self saveResumeMap];
     if (!keep.count) { [_tasks removeObject:t]; [self save]; [self notify]; [self pump]; return; }
     t.tracks = keep;
     [self recount:t];
@@ -270,8 +300,10 @@
         [NSFileManager.defaultManager removeItemAtPath:[self fileFor:tid] error:nil];
         [self.failedIds removeObject:tid];
         [self.retryMap removeObjectForKey:tid];
+        [self.resumeMap removeObjectForKey:tid];   // 明确重下：丢掉断点，从头来
     }
     [self saveFailed];
+    [self saveResumeMap];
     [self recount:t];
     t.state = ADTaskStateQueued;
     [self save]; [self notify]; [self pump];
@@ -333,7 +365,7 @@
     if (!t) return;
     if (t == self.runningTask) {
         self.gen += 1;
-        [self.current cancel];
+        [self captureResumeFor:self.currentTrackId task:self.current];   // 留断点，恢复时续传
         self.current = nil;
         self.runningTask = nil;
         self.resolving = NO;
@@ -355,7 +387,9 @@
     for (ADTrack *tr in t.tracks) {
         NSString *p = [self fileFor:tr.trackId];
         if ([NSFileManager.defaultManager fileExistsAtPath:p]) [NSFileManager.defaultManager removeItemAtPath:p error:nil];
+        [self.resumeMap removeObjectForKey:tr.trackId];
     }
+    [self saveResumeMap];
     [_tasks removeObject:t];
     [self save]; [self notify];
     [self pump];
@@ -363,7 +397,8 @@
 - (void)pauseAll {
     for (ADTask *t in _tasks) if (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued) t.state = ADTaskStatePaused;
     self.gen += 1;
-    [self.current cancel]; self.current = nil; self.runningTask = nil; self.resolving = NO; self.currentTrackId = nil;
+    [self captureResumeFor:self.currentTrackId task:self.current];
+    self.current = nil; self.runningTask = nil; self.resolving = NO; self.currentTrackId = nil;
     [self save]; [self notify];
 }
 - (void)resumeAll {
@@ -404,6 +439,19 @@
     self.resolving = YES;
     self.currentTrackId = tr.trackId;
     self.currentWritten = 0; self.currentExpected = 0;
+    NSData *resumeData = tr.trackId.length ? self.resumeMap[tr.trackId] : nil;
+    if (resumeData.length) {
+        // 有断点直接续传，不必再取一次地址；断点只用一次，用掉即删（续传失败走既有重试，届时会重新取地址整集下）
+        [self.resumeMap removeObjectForKey:tr.trackId];
+        [self saveResumeMap];
+        self.resolving = NO;
+        self.current = [self.session downloadTaskWithResumeData:resumeData];
+        self.current.taskDescription = tr.trackId;
+        [self.current resume];
+        ADLogTag(@"DL", @"断点续传 第%ld/%lu集 %@", (long)t.cursor + 1, (unsigned long)t.tracks.count, tr.title ?: tr.trackId);
+        [self notify];
+        return;
+    }
     NSInteger myGen = self.gen;
     __weak typeof(self) w = self;
     [[ADApi shared] playURLOf:tr done:^(NSString *url, NSDictionary *headers, NSString *err) {
@@ -467,10 +515,11 @@
     [fm copyItemAtPath:location.path toPath:dst error:nil];
     NSDictionary *attr = [fm attributesOfItemAtPath:dst error:nil];
     NSHTTPURLResponse *hr = [task.response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)task.response : nil;
-    if ([attr fileSize] < 8000) ADLogError(@"DL", @"✗ 下载落盘过小 trackId=%@ %lluB · HTTP %ld · 类型 %@ · 声明长度 %lld(多半是服务端返回了错误页)", tid, [attr fileSize], (long)hr.statusCode, hr.MIMEType ?: @"?", task.countOfBytesExpectedToReceive);
+    BOOL badHTTP = hr && (hr.statusCode < 200 || hr.statusCode >= 300);   // 状态非 2xx，哪怕错误页够大也不能当成功
+    if ([attr fileSize] < 8000 || badHTTP) ADLogError(@"DL", @"✗ 下载无效 trackId=%@ %lluB · HTTP %ld · 类型 %@ · 声明长度 %lld(多半是服务端返回了错误页)", tid, [attr fileSize], (long)hr.statusCode, hr.MIMEType ?: @"?", task.countOfBytesExpectedToReceive);
     else ADLogTag(@"DL", @"下载完成 trackId=%@ %.1fMB .%@", tid, [attr fileSize] / 1048576.0, ext);
-    // 文件没写成 / 太小（多半是服务端返回的错误页）就别当成功，交回重试
-    if (!attr || [attr fileSize] < 8000) {
+    // 文件没写成 / 太小 / 状态非 2xx（多半是服务端返回的错误页）就别当成功，交回重试
+    if (!attr || [attr fileSize] < 8000 || badHTTP) {
         [fm removeItemAtPath:dst error:nil];
         __weak typeof(self) w0 = self;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -495,6 +544,7 @@
         return;
     }
     if (tid.length) [self.retryMap removeObjectForKey:tid];
+    if (tid.length && self.resumeMap[tid]) { [self.resumeMap removeObjectForKey:tid]; [self saveResumeMap]; }   // 成功了，断点作废
     self.waitCount = 0;
     __weak typeof(self) w = self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -515,6 +565,10 @@
 
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if (!error || error.code == NSURLErrorCancelled) return;   // 暂停/删除时主动取消，不算失败
+    // 系统在错误里给了断点数据就存下来，下面重试时 stepTask 会优先续传而不是整集重下
+    NSData *rd = error.userInfo[NSURLSessionDownloadTaskResumeData];
+    NSString *etid = task.taskDescription;
+    if (rd.length && etid.length && ![self hasLocal:etid]) { self.resumeMap[etid] = rd; [self saveResumeMap]; }
     ADLogError(@"DL", @"✗ 下载出错 trackId=%@ %@ (code %ld)", task.taskDescription, error.localizedDescription, (long)error.code);
     [self beginBG];
     __weak typeof(self) w = self;

@@ -623,19 +623,31 @@
 - (void)loadPage {
     if (self.loading || !self.more) return;
     self.loading = YES;
+    NSInteger reqPage = self.page;   // 本次请求的页码：cachedGET 会先缓存后网络回调两次，必须按请求页落账，不能读会被推进的 self.page
     __weak typeof(self) w = self;
-    [[ADApi shared] search:self.keyword page:self.page done:^(NSArray<ADAlbum *> *list, BOOL more, BOOL cached, NSString *err) {
+    [[ADApi shared] search:self.keyword page:reqPage done:^(NSArray<ADAlbum *> *list, BOOL more, BOOL cached, NSString *err) {
         __strong typeof(w) self = w; if (!self) return;
-        self.loading = NO;
-        self.more = list.count > 0;
-        if (list.count) {
-            if (self.page == 1) [self.list removeAllObjects];
-            [self.list addObjectsFromArray:list];
-            self.page += 1;
+        BOOL finalCb = !cached || err != nil;   // 网络回调，或网络失败后带 err 的缓存兜底回调，才算这次请求结束
+        if (cached) {
+            // 缓存回调只展示、不落账：不追加、不推进页码——否则随后的网络回调会把同一页再加一遍、页码还跳过一页。
+            // 第一页先把缓存顶上让界面不空着；正式数据等网络回调按 reqPage 落账。
+            if (err) self.loading = NO;
+            if (reqPage == 1 && self.page == 1 && list.count) {
+                [self.list removeAllObjects];
+                [self.list addObjectsFromArray:list];
+            }
+        } else {
+            self.loading = NO;
+            self.more = list.count > 0;
+            if (list.count) {
+                if (reqPage == 1) [self.list removeAllObjects];
+                [self.list addObjectsFromArray:list];
+                self.page = reqPage + 1;
+            }
         }
         NSInteger hits = 0;
         for (ADAlbum *a in self.list) if ([self relevanceOf:a] == 0) hits += 1;
-        if (hits == 0 && self.more && self.autoPages < 2) {
+        if (finalCb && hits == 0 && self.more && self.autoPages < 2) {
             // 第一屏没有标题含关键词的，自动再翻两页
             self.autoPages += 1;
             [self loadPage];
@@ -648,7 +660,7 @@
             }];
         }
         NSArray *shown = [self visible];
-        if (self.catIndex != 0 && shown.count < 6 && self.more && self.autoPages < 6) {
+        if (finalCb && self.catIndex != 0 && shown.count < 6 && self.more && self.autoPages < 6) {
             self.autoPages += 1;
             [self loadPage];
         }
