@@ -144,6 +144,19 @@ static double ADNum(id o, NSString *k) {
     t.duration = ADNum(j, @"duration");
     return t.trackId.length ? t : nil;
 }
+- (void)encodeWithCoder:(NSCoder *)c {
+    [c encodeObject:_trackId forKey:@"trackId"]; [c encodeObject:_title forKey:@"title"];
+    [c encodeObject:_albumId forKey:@"albumId"]; [c encodeObject:_provider forKey:@"provider"];
+    [c encodeInteger:_index forKey:@"index"]; [c encodeDouble:_duration forKey:@"duration"];
+}
+- (instancetype)initWithCoder:(NSCoder *)c {
+    if ((self = [super init])) {
+        _trackId = [c decodeObjectForKey:@"trackId"]; _title = [c decodeObjectForKey:@"title"];
+        _albumId = [c decodeObjectForKey:@"albumId"]; _provider = [c decodeObjectForKey:@"provider"];
+        _index = [c decodeIntegerForKey:@"index"]; _duration = [c decodeDoubleForKey:@"duration"];
+    }
+    return self;
+}
 @end
 
 // ───────────────── 存储 ─────────────────

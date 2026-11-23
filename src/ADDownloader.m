@@ -30,6 +30,7 @@
 @property (nonatomic, strong) NSURLSessionDownloadTask *current;
 @property (nonatomic, strong) ADTask *runningTask;
 @property (nonatomic, assign) BOOL resolving;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *resumeDataByTrack;
 @end
 
 @implementation ADDownloader
@@ -39,7 +40,11 @@
     dispatch_once(&once, ^{
         d = [ADDownloader new];
         [d load];
-        NSURLSessionConfiguration *c = [NSURLSessionConfiguration defaultSessionConfiguration];
+        [d loadResumeData];
+        // 后台会话：App 被挂起时下载可继续；注意后台会话的 delegate 回调会在 App 被唤醒时补发，
+        // 任务状态机仍以 runningTask 为准，系统级任务恢复（杀进程后接管未完成任务）未做全量对账，见 PR 说明。
+        NSURLSessionConfiguration *c = [NSURLSessionConfiguration backgroundSessionConfigurationWithIdentifier:@"com.leo.audiodown.downloads"];
+        c.sessionSendsLaunchEvents = YES;
         d.session = [NSURLSession sessionWithConfiguration:c delegate:d delegateQueue:nil];
     });
     return d;
@@ -55,6 +60,23 @@
 - (NSString *)listPath {
     NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     return [d stringByAppendingPathComponent:@"downloads.dat"];
+}
+- (NSString *)resumePath {
+    NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    return [d stringByAppendingPathComponent:@"downloads-resume.dat"];
+}
+- (void)loadResumeData {
+    NSSet *set = [NSSet setWithObjects:NSMutableDictionary.class, NSDictionary.class, NSString.class, NSData.class, nil];
+    NSData *d = [NSData dataWithContentsOfFile:[self resumePath]];
+    _resumeDataByTrack = (d ? [NSKeyedUnarchiver unarchivedObjectOfClasses:set fromData:d error:nil] : nil) ?: [NSMutableDictionary dictionary];
+}
+- (void)saveResumeData {
+    [[NSKeyedArchiver archivedDataWithRootObject:_resumeDataByTrack requiringSecureCoding:NO error:nil] writeToFile:[self resumePath] atomically:YES];
+}
+- (void)storeResumeData:(NSData *)data forTrack:(NSString *)trackId {
+    if (!data.length || !trackId.length) return;
+    self.resumeDataByTrack[trackId] = data;
+    [self saveResumeData];
 }
 - (void)load {
     NSSet *set = [NSSet setWithObjects:NSMutableArray.class, NSArray.class, ADTask.class, ADTrack.class, NSString.class, nil];
@@ -131,10 +153,17 @@
 - (void)pauseTask:(ADTask *)t {
     if (!t) return;
     if (t == self.runningTask) {
-        [self.current cancel];
+        NSURLSessionDownloadTask *cur = self.current;
+        NSString *tid = cur.taskDescription;
         self.current = nil;
         self.runningTask = nil;
         self.resolving = NO;
+        // 暂停时保留断点数据，继续时优先续传而不是从零下载
+        __weak typeof(self) w = self;
+        [cur cancelByProducingResumeData:^(NSData *resumeData) {
+            __strong typeof(w) self = w; if (!self) return;
+            [self storeResumeData:resumeData forTrack:tid];
+        }];
     }
     if (t.state != ADTaskStateDone) t.state = ADTaskStatePaused;
     [self save]; [self notify];
@@ -151,13 +180,22 @@
         NSString *p = [self fileFor:tr.trackId];
         if ([NSFileManager.defaultManager fileExistsAtPath:p]) [NSFileManager.defaultManager removeItemAtPath:p error:nil];
     }
+    for (ADTrack *tr in t.tracks) [self.resumeDataByTrack removeObjectForKey:tr.trackId];
+    [self saveResumeData];
     [_tasks removeObject:t];
     [self save]; [self notify];
     [self pump];
 }
 - (void)pauseAll {
     for (ADTask *t in _tasks) if (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued) t.state = ADTaskStatePaused;
-    [self.current cancel]; self.current = nil; self.runningTask = nil;
+    NSURLSessionDownloadTask *cur = self.current;
+    NSString *tid = cur.taskDescription;
+    self.current = nil; self.runningTask = nil; self.resolving = NO;
+    __weak typeof(self) w = self;
+    [cur cancelByProducingResumeData:^(NSData *resumeData) {
+        __strong typeof(w) self = w; if (!self) return;
+        [self storeResumeData:resumeData forTrack:tid];
+    }];
     [self save]; [self notify];
 }
 - (void)resumeAll {
@@ -211,7 +249,14 @@
         [headers enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *s) {
             if ([v isKindOfClass:NSString.class] && [v length]) [r setValue:v forHTTPHeaderField:k];
         }];
-        self.current = [self.session downloadTaskWithRequest:r];
+        NSData *resumeData = self.resumeDataByTrack[tr.trackId];
+        if (resumeData.length) {
+            [self.resumeDataByTrack removeObjectForKey:tr.trackId];
+            [self saveResumeData];
+            self.current = [self.session downloadTaskWithResumeData:resumeData];
+        } else {
+            self.current = [self.session downloadTaskWithRequest:r];
+        }
         self.current.taskDescription = tr.trackId;
         [self.current resume];
         [self notify];
@@ -220,6 +265,23 @@
 
 - (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location {
     NSString *tid = task.taskDescription;
+    // 校验：非 2xx 或文件过小（错误页/截断）一律计失败，不把错误内容落盘成音频
+    NSInteger code = [(NSHTTPURLResponse *)task.response statusCode];
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:location.path error:nil];
+    BOOL ok = (code >= 200 && code < 300) && attrs.fileSize >= 40000;
+    if (!ok) {
+        ADTask *ft = self.runningTask;
+        if (!ft) { for (ADTask *x in _tasks) if (x.state == ADTaskStateRunning) { ft = x; break; } }
+        __weak typeof(self) wf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(wf) self = wf; if (!self) return;
+            if (ft) { ft.failed += 1; ft.cursor += 1; }
+            self.current = nil;
+            [self save]; [self notify];
+            if (ft) [self stepTask:ft];
+        });
+        return;
+    }
     NSString *dst = [self fileFor:tid];
     [NSFileManager.defaultManager removeItemAtPath:dst error:nil];
     [[NSFileManager defaultManager] copyItemAtPath:location.path toPath:dst error:nil];
@@ -237,6 +299,8 @@
 
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if (!error) return;
+    NSData *rd = error.userInfo[NSURLSessionDownloadTaskResumeData];
+    if (rd.length && task.taskDescription.length) [self storeResumeData:rd forTrack:task.taskDescription];
     __weak typeof(self) w = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         __strong typeof(w) self = w; if (!self) return;

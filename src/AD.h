@@ -23,7 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (instancetype)fromJSON:(NSDictionary *)j;
 @end
 
-@interface ADTrack : NSObject
+@interface ADTrack : NSObject <NSCoding>
 @property (nonatomic, copy) NSString *trackId, *title, *albumId, *provider;
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, assign) double duration;
