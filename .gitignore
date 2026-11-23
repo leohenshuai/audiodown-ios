@@ -1,0 +1,9 @@
+# 打包产物：IPA 只走 Actions artifact / Release，不进仓库（防根目录 IPA 再被提交）
+*.ipa
+build/
+Payload/
+
+# Xcode / macOS
+xcuserdata/
+*.xcuserstate
+.DS_Store

@@ -1,7 +1,7 @@
 name: Build AudioDown
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/5.5 ]
   workflow_dispatch:
     inputs:
       release:
@@ -11,6 +11,11 @@ on:
 
 permissions:
   contents: write
+
+# 同一分支连推多次时取消旧构建，只跑最新一次
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -40,6 +45,7 @@ jobs:
         with:
           name: Audiodown-IPA
           path: Audiodown-unsigned.ipa
+          retention-days: 14
 
       # 只有显式要求发布时才创建 Release（App 的「检查更新」读取 releases/latest）。
       # 默认 false：编译成功只保留 Actions 产物，不会对外发布新版。
