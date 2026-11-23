@@ -208,5 +208,4 @@ Artifact 下载下来后在本地使用，不要把 IPA 再提交回项目目录
 ## 11. 相关文件
 
 - 详细接口笔记与迭代记录：[PROJECT.md](PROJECT.md)
-- 预览图（PIL 直绘，不是真机截图）：`preview/*.png`
 - 图标源图：`icon-preview.png`，各尺寸在 `src/Assets/`

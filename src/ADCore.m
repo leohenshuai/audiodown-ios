@@ -293,6 +293,16 @@ static double ADNum(id o, NSString *k) {
 @end
 
 // ───────────────── 工具 ─────────────────
+// 封面 URL 标记（associated object）：cell 复用后回调赋值前校验，防串图
+static char ADCoverURLKey;
+static NSString *ADCoverSHA1(NSString *s) {
+    NSData *in = [s dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char out[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(in.bytes, (CC_LONG)in.length, out);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", out[i]];
+    return hex;
+}
 @implementation ADUtil
 + (UIColor *)brand { return [UIColor colorWithRed:0.973 green:0.392 blue:0.26 alpha:1]; }
 + (UIColor *)bg { return [UIColor colorWithRed:0.067 green:0.047 blue:0.035 alpha:1]; }
@@ -348,16 +358,7 @@ static double ADNum(id o, NSString *k) {
     return d;
 }
 
-// 封面 URL 标记（associated object）：cell 复用后回调赋值前校验，防串图
-static char ADCoverURLKey;
-static NSString *ADCoverSHA1(NSString *s) {
-    NSData *in = [s dataUsingEncoding:NSUTF8StringEncoding];
-    unsigned char out[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(in.bytes, (CC_LONG)in.length, out);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", out[i]];
-    return hex;
-}
+// 封面 URL 标记与 SHA1 文件名辅助函数定义在 ADUtil 实现之前的文件作用域
 // 磁盘封面总量上限：超过约 50MB 时按修改时间从旧到新删
 + (void)trimCoverCache {
     NSFileManager *fm = NSFileManager.defaultManager;

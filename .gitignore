@@ -1,0 +1,12 @@
+# Build output
+build/
+*.ipa
+*.app
+
+# macOS
+.DS_Store
+
+# Xcode / misc
+xcuserdata/
+*.xcworkspace
+DerivedData/
