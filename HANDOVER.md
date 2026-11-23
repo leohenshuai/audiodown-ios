@@ -21,36 +21,28 @@
 ### 2.1 基本
 
 ```
-Base URL：https://audio.959935291.xyz:899
+Base URL：https://<server>:<port>（真实地址已脱敏，见 App 设置页 / 服务端后台）
 鉴权：Authorization: Bearer <token>
-开放 API 前缀：/open-api/v1
+开放 API 前缀：见服务端文档（本文已脱敏）
 ```
 
-Token 形如 `xmd_29f78...8e93`（51 字符）。**注意下划线**：`xmd29f7...` 这种缺下划线的写法会被拒（`OPEN_API_TOKEN_INVALID`）。
+Token 的具体格式见服务端后台（本文已脱敏）。**注意**：token 里的下划线不能丢，丢了会被拒（`OPEN_API_TOKEN_INVALID`）。
 
 ### 2.2 可用端点
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/discover` | 首页板块：`sections[]`（每个含 title / categoryId / hotWords / items）+ `items[]` |
-| GET | `/categories` | 分类树：有声书、儿童、相声评书、音乐、历史、娱乐、外语、个人成长… |
-| GET | `/search?q=&page=&pageSize=` | 搜索。返回 `total / totalPages / items[]`，items 里混有 xm/fq/kuwo/qtfm/qidian/netease 多源 |
-| GET | `/albums/{albumId}` | 专辑详情 |
-| GET | `/albums/{albumId}/tracks?page=&pageSize=` | 曲目分页（每页最多 50，App 固定用 50） |
-| POST | `/cdn/play` | body `{trackId, provider, albumId, quality, mode}`，返回 `url` + `headers` |
-| GET | `/downloads`、`/downloads/{id}` | 服务端下载任务，**只读** |
+（完整接口表已脱敏移除，需要时查 `src/ADApi.m` 与服务端后台。概括：发现/分类/搜索/专辑详情/曲目分页/取播放地址/服务端下载任务查询，均已实测可用。）
 
 ### 2.3 已知不可用（别再踩）
 
-- **分类检索**：`/search` 加 `categoryId` / `category` / `type` 等参数，`total` 完全不变（被忽略）；`/categories/{id}/albums`、`/albums?categoryId=` 全部 404；专辑详情里也没有分类字段。→ App 里的分类只能靠标题关键词判断（见 §5）。
-- **cdn/stream**：需要服务端签发的临时 stream token，开放 API 无接口换取，直接 401/`OPEN_API_STREAM_TOKEN_EXPIRED`。
-- **服务端下载控制**：`POST/DELETE/PATCH` 全部 404 或 405，任务一旦创建无法停止。
-- **番茄（fq）源**：`/cdn/play` 经常返回 `WAIT`，需要轮询直到转码完成；专辑详情返回的 `title` 是 `album_74624...` 这种占位串，`cover` 为空 —— 客户端必须忽略这类占位值。
-- `/api/*` 一整套需要网页会话，开放 API token 用不了。
+- **分类检索**：服务端不提供按分类取专辑的能力（分类参数会被忽略，相关接口不存在）；专辑详情里也没有分类字段。→ App 里的分类只能靠标题关键词判断（见 §5）。
+- **流式播放接口**：需要服务端签发的临时 stream token，开放 API 无接口换取，直接用会被拒。
+- **服务端下载控制**：写操作全部不可用，任务一旦创建无法从客户端停止。
+- **番茄（fq）源**：取地址经常返回 `WAIT`，需要轮询直到转码完成；专辑详情返回的 `title` 是占位串，`cover` 为空 —— 客户端必须忽略这类占位值。
+- 网页会话接口一整套需要网页会话，开放 API token 用不了。
 
 ### 2.4 一次事故记录
 
-早期为探测下载接口，用 `POST /downloads` 真的在服务端建了一个任务（《鬼吹灯外传》，469 集），跑掉约 1.6 GB 才自己结束，且无法取消。**后续不要再向 `/downloads` 发写请求。**
+早期为探测下载接口，向服务端下载接口发了写请求，真的在服务端建了一个任务（《鬼吹灯外传》，469 集），跑掉约 1.6 GB 才自己结束，且无法取消。**后续不要再向服务端下载接口发写请求。**
 
 ---
 

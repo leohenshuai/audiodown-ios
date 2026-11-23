@@ -53,26 +53,18 @@
 ## 3. 服务端接口（实测）
 
 ```
-Base：https://audio.959935291.xyz:899
-鉴权：Authorization: Bearer <token>        前缀：/open-api/v1
+Base：https://<server>:<port>（真实地址已脱敏，见 App 设置页 / 服务端后台）
+鉴权：Authorization: Bearer <token>        前缀：见服务端文档（本文已脱敏）
 ```
 
-Token 形如 `xmd_29f7…`，**下划线不能丢**，丢了报 `OPEN_API_TOKEN_INVALID`。
+Token 格式见服务端后台（本文已脱敏）；**下划线不能丢**，丢了报 `OPEN_API_TOKEN_INVALID`。
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/discover` | 首页板块 |
-| GET | `/categories` | 分类树（仅展示，**不能按分类检索**） |
-| GET | `/search?q=&page=&pageSize=` | 搜索，混有多个源 |
-| GET | `/albums/{id}` | 专辑详情 |
-| GET | `/albums/{id}/tracks?page=&pageSize=&targetChapterIndex=` | 目录，**必须带 `targetChapterIndex`**（§4.1） |
-| POST | `/cdn/play` | 取音频地址与请求头；番茄源会返回 `downloadPending`，需轮询 |
-| GET | `/downloads` | 服务端任务，**只读** |
+（完整接口表已脱敏移除，需要时查 `src/ADApi.m` 与服务端后台。概括：发现/分类/搜索/专辑详情/目录/取播放地址/服务端下载任务查询，均已实测可用；其中目录请求**必须带目标章节定位参数**，见 §4.1。）
 
 **不要再碰的**
-- `POST /downloads`：会在服务端真的开下载任务，**无法停止**。早期调试时误开过一个 469 集的任务，吃掉约 1.6 GB。
-- `/api/*`：需要网页会话 cookie，token 不认。
-- 分类检索：`categoryId` 等参数被服务端忽略，分类专辑接口 404。App 里的分类只是**标题关键词猜测**。
+- 向服务端下载接口发写请求：会在服务端真的开下载任务，**无法停止**。早期调试时误开过一个 469 集的任务，吃掉约 1.6 GB。
+- 网页会话接口：需要网页会话 cookie，token 不认。
+- 分类检索：相关参数被服务端忽略，没有按分类取专辑的接口。App 里的分类只是**标题关键词猜测**。
 
 ---
 

@@ -1,8 +1,44 @@
 #import "AD.h"
+#import <Security/Security.h>
 
 static NSString *ADPref(NSString *k, NSString *d) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
     return v.length ? v : d;
+}
+
+// ───────────────── 凭据（Keychain）─────────────────
+// token / 网页账号 / 密码只存 Keychain（SecItem 写法照 ADUpdater），不再落 NSUserDefaults 明文。
+static NSString *const ADConfigService = @"com.leo.audiodown.config";
+static NSString *ADKeychainGet(NSString *account) {
+    NSDictionary *q = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                        (__bridge id)kSecAttrService: ADConfigService, (__bridge id)kSecAttrAccount: account,
+                        (__bridge id)kSecReturnData: @YES, (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne};
+    CFTypeRef out = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &out) != errSecSuccess || !out) return nil;
+    NSData *d = (__bridge_transfer NSData *)out;
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+static void ADKeychainSet(NSString *account, NSString *value) {
+    NSDictionary *base = @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+                           (__bridge id)kSecAttrService: ADConfigService, (__bridge id)kSecAttrAccount: account};
+    SecItemDelete((__bridge CFDictionaryRef)base);
+    if (!value.length) return;
+    NSMutableDictionary *add = [base mutableCopy];
+    add[(__bridge id)kSecValueData] = [value dataUsingEncoding:NSUTF8StringEncoding];
+    add[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
+    SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+}
+// 先读 Keychain；没有就把 NSUserDefaults 里的旧明文搬过去并删掉明文键（一次性迁移，老版本升级不丢登录）
+static NSString *ADCredential(NSString *account, NSString *legacyKey) {
+    NSString *v = ADKeychainGet(account);
+    if (v) return v;
+    NSString *old = [[NSUserDefaults standardUserDefaults] stringForKey:legacyKey];
+    if (old.length) {
+        ADKeychainSet(account, old);
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:legacyKey];
+        return old;
+    }
+    return @"";
 }
 
 @implementation ADConfig
@@ -13,16 +49,20 @@ static NSString *ADPref(NSString *k, NSString *d) {
 }
 - (void)load {
     _baseURL = ADPref(@"ad.base", @"https://audio.959935291.xyz:899");
-    _token = ADPref(@"ad.token", @"");
-    _username = ADPref(@"ad.user", @"");
-    _password = ADPref(@"ad.pass", @"");
+    _token = ADCredential(@"token", @"ad.token");
+    _username = ADCredential(@"user", @"ad.user");
+    _password = ADCredential(@"pass", @"ad.pass");
 }
 - (void)save {
     NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
-    [u setObject:_baseURL forKey:@"ad.base"];
-    [u setObject:_token forKey:@"ad.token"];
-    [u setObject:_username ?: @"" forKey:@"ad.user"];
-    [u setObject:_password ?: @"" forKey:@"ad.pass"];
+    [u setObject:_baseURL forKey:@"ad.base"];   // baseURL 非敏感，留在 defaults
+    ADKeychainSet(@"token", _token);
+    ADKeychainSet(@"user", _username);
+    ADKeychainSet(@"pass", _password);
+    // 防御：清掉历史明文键，避免旧数据/备份还原把明文又带回来
+    [u removeObjectForKey:@"ad.token"];
+    [u removeObjectForKey:@"ad.user"];
+    [u removeObjectForKey:@"ad.pass"];
 }
 - (NSDictionary *)headers {
     NSMutableDictionary *h = [NSMutableDictionary dictionary];

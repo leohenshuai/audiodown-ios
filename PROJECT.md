@@ -14,28 +14,20 @@
 - 专辑页、播放器页:封面 + 章节列表 + 倍速/定时/章节切换
 
 ## 服务端接口(已实测)
-Base:`https://audio.959935291.xyz:899`,认证 `Authorization: Bearer <token>`(`xmd_29f7…` 带下划线)
+Base:`https://<server>:<port>`(真实地址已脱敏,见 App 设置页 / 服务端后台),认证 `Authorization: Bearer <token>`(token 里的下划线不能丢)
 
-| 用途 | 方法 路径 |
-|---|---|
-| 发现页 | GET `/open-api/v1/discover`(`sections[].items[]`) |
-| 分类 | GET `/open-api/v1/categories`(无按分类取专辑的接口) |
-| 搜索 | GET `/open-api/v1/search?q=&page=&pageSize=` |
-| 专辑详情 | GET `/open-api/v1/albums/{albumId}` |
-| 章节列表 | GET `/open-api/v1/albums/{albumId}/tracks?page=&pageSize=` |
-| 播放地址 | POST `/open-api/v1/cdn/play` body `{trackId,provider,albumId}` → `url` + `headers`;番茄源 `downloadPending` 需轮询 |
-| 下载任务 | GET `/open-api/v1/downloads`(只读,没有停止接口) |
+(完整接口表已脱敏移除,需要时查 `src/ADApi.m` 与服务端后台。概括:发现/分类/搜索/专辑详情/章节列表/取播放地址/服务端下载任务查询,均已实测可用;无按分类取专辑的接口;服务端下载任务只读,没有停止接口。)
 
 ## 已知坑
-- `/api/*` 只认网页会话 cookie,不认 token
+- 网页会话接口只认网页会话 cookie,不认 token
 - token 下划线丢了会报 `OPEN_API_TOKEN_INVALID`
-- 播放必须带 `/cdn/play` 返回的 headers(AVURLAsset 用 `AVURLAssetHTTPHeaderFieldsKey`)
+- 播放必须带取地址接口返回的 headers(AVURLAsset 用 `AVURLAssetHTTPHeaderFieldsKey`)
 - 开放 API 没有进度同步接口,进度只存本地(Documents 下归档)
-- `POST /open-api/v1/downloads` 会真的在服务端排队下载,调试时别碰
+- 向服务端下载接口发写请求会真的在服务端排队下载,调试时别碰
 
 ## 下载
-- **本机下载**(自己实现,`ADDownloader.m`):专辑页「缓存到本机」→ 逐集调 cdn/play 取地址→带 headers 下载到 `Documents/audio/<trackId>.m4a`;设置页可查看进度、点击暂停/继续、左滑删除、全部暂停/继续;已缓存的集直接本地播放
-- **服务端下载任务**:开放 API 只有 `GET /open-api/v1/downloads` 与 `/downloads/{id}`,实测 POST/DELETE/PATCH `/downloads/{id}/stop|cancel|pause|resume` 全部 404,无法从客户端控制,只能去网页后台操作
+- **本机下载**(自己实现,`ADDownloader.m`):专辑页「缓存到本机」→ 逐集调取地址接口→带 headers 下载到 `Documents/audio/<trackId>.<真实格式>`;设置页可查看进度、点击暂停/继续、左滑删除、全部暂停/继续;已缓存的集直接本地播放
+- **服务端下载任务**:接口只读,写操作(停止/取消/暂停/继续)全部不可用,无法从客户端控制,只能去网页后台操作
 
 ## 版本记录
 - v1.0(2026-10-24):首页/搜索/书架/专辑/播放器/设置全部完成;本机下载;本地 JSON 缓存;下拉刷新;token 遮罩;播放页按「听见有声」1:1 重排(封面 min(宽-24,高52%),间隙 ≤22,控制行与底部工具行固定 18)

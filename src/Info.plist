@@ -42,10 +42,29 @@
 	</array>
 	<key>UIUserInterfaceStyle</key>
 	<string>Dark</string>
+	<!-- ATS 收窄（原 NSAllowsArbitraryLoads=true 已移除）：依据为代码中实际用到的域名——
+	     服务端 base 为 https（域名 959935291.xyz，见 ADConfig 默认值），封面来自 imagev2.xmcdn.com，
+	     播放/下载音频地址由服务端下发、历史上存在 http 源。故仅对服务器域名与 xmcdn 域名
+	     放行 http 例外（含子域名），其余域名一律要求 https。 -->
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>959935291.xyz</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+			<key>xmcdn.com</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>CFBundleIcons</key>
 	<dict>
