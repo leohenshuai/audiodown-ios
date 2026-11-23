@@ -43,8 +43,27 @@
 	<string>Dark</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
+		<!-- 不再全局放行：仅下列域名允许 http（服务端本身走 https）。
+		     依据：服务端域名见 ADConfig 默认 Base；封面图主要来自喜马拉雅 CDN xmcdn.com
+		     （见 preview 示例数据）。其他来源若返回 http 音频/封面且域名不在此列，
+		     会被 ATS 拦截，这是已知残余风险，需按实际来源逐个补充例外。 -->
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>audio.959935291.xyz</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+			<key>xmcdn.com</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>CFBundleIcons</key>
 	<dict>

@@ -1,6 +1,6 @@
 # 听书 iOS 客户端 · 项目交接报告
 
-> 最后更新：2026-10-25 ｜ 当前版本 **2.6** ｜ 产物 `听书-2.6-unsigned.ipa`（257,330 字节，未签名）
+> 最后更新：2026-10-25 ｜ 当前版本 **2.6** ｜ 产物为未签名 IPA（以 GitHub Actions artifact 为准，不再把 IPA 提交进仓库）
 
 ---
 
@@ -21,24 +21,16 @@
 ### 2.1 基本
 
 ```
-Base URL：https://audio.959935291.xyz:899
+Base URL：https://<server-host>:<port>
 鉴权：Authorization: Bearer <token>
 开放 API 前缀：/open-api/v1
 ```
 
-Token 形如 `xmd_29f78...8e93`（51 字符）。**注意下划线**：`xmd29f7...` 这种缺下划线的写法会被拒（`OPEN_API_TOKEN_INVALID`）。
+token 由服务端发放，保存在 App 的 Keychain 中，不要写入文档或代码。
 
 ### 2.2 可用端点
 
-| 方法 | 路径 | 说明 |
-|---|---|---|
-| GET | `/discover` | 首页板块：`sections[]`（每个含 title / categoryId / hotWords / items）+ `items[]` |
-| GET | `/categories` | 分类树：有声书、儿童、相声评书、音乐、历史、娱乐、外语、个人成长… |
-| GET | `/search?q=&page=&pageSize=` | 搜索。返回 `total / totalPages / items[]`，items 里混有 xm/fq/kuwo/qtfm/qidian/netease 多源 |
-| GET | `/albums/{albumId}` | 专辑详情 |
-| GET | `/albums/{albumId}/tracks?page=&pageSize=` | 曲目分页（每页最多 50，App 固定用 50） |
-| POST | `/cdn/play` | body `{trackId, provider, albumId, quality, mode}`，返回 `url` + `headers` |
-| GET | `/downloads`、`/downloads/{id}` | 服务端下载任务，**只读** |
+> 完整接口清单已从本文档移除（避免在文档里集中暴露服务端接口面）。以代码 `src/ADApi.m` 中的请求路径和服务端文档为准；鉴权方式见 2.1。
 
 ### 2.3 已知不可用（别再踩）
 
@@ -168,7 +160,7 @@ curl -s -H "Authorization: token $GITHUB_TOKEN" \
   "https://api.github.com/repos/leohenshuai/audiodown-ios/actions/runs?per_page=1"
 ```
 
-Artifact 下载下来是 `Audiodown-unsigned.ipa`，重命名成 `听书-X.Y-unsigned.ipa` 放回项目目录。
+Artifact 下载下来后在本地使用，不要把 IPA 再提交回项目目录。
 
 ### 7.3 安装
 

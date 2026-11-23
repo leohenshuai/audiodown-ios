@@ -2,7 +2,7 @@
 
 ## 形态
 - 原生 Objective-C + UIKit(界面风格复刻「听见有声」),纯代码布局,无 Swift / 无 Storyboard
-- 仓库:https://github.com/leohenshuai/audiodown-ios(私有),推 main 自动编译
+- 仓库:leohenshuai/audiodown-ios（可见性以 GitHub 仓库设置为准）,推 main 自动编译
 - 编译:GitHub Actions `Build AudioDown`(macos-14,xcrun clang)
 - 产物:未签名 IPA,bundle id `com.leo.audiodown`
 - 源码:`src/AD.h`(声明)、`ADCore.m`(配置/模型/存储/工具)、`ADApi.m`(网络)、`ADPlayer.m`(播放器)、`ADViews.m`(首页/搜索/书架/卡片/迷你条)、`ADDetail.m`(专辑页/播放器页/设置)、`main.m`
@@ -14,21 +14,15 @@
 - 专辑页、播放器页:封面 + 章节列表 + 倍速/定时/章节切换
 
 ## 服务端接口(已实测)
-Base:`https://audio.959935291.xyz:899`,认证 `Authorization: Bearer <token>`(`xmd_29f7…` 带下划线)
+Base:服务端地址（不在文档中记录），认证 `Authorization: Bearer <token>`（token 由服务端发放，勿写入文档）
 
-| 用途 | 方法 路径 |
-|---|---|
-| 发现页 | GET `/open-api/v1/discover`(`sections[].items[]`) |
-| 分类 | GET `/open-api/v1/categories`(无按分类取专辑的接口) |
-| 搜索 | GET `/open-api/v1/search?q=&page=&pageSize=` |
-| 专辑详情 | GET `/open-api/v1/albums/{albumId}` |
-| 章节列表 | GET `/open-api/v1/albums/{albumId}/tracks?page=&pageSize=` |
-| 播放地址 | POST `/open-api/v1/cdn/play` body `{trackId,provider,albumId}` → `url` + `headers`;番茄源 `downloadPending` 需轮询 |
-| 下载任务 | GET `/open-api/v1/downloads`(只读,没有停止接口) |
+| 说明 |
+|---|
+| 完整接口清单已从本文档移除，以代码 `src/ADApi.m` 中的请求路径为准 |
 
 ## 已知坑
 - `/api/*` 只认网页会话 cookie,不认 token
-- token 下划线丢了会报 `OPEN_API_TOKEN_INVALID`
+- token 里的下划线等字符丢了会报 `OPEN_API_TOKEN_INVALID`
 - 播放必须带 `/cdn/play` 返回的 headers(AVURLAsset 用 `AVURLAssetHTTPHeaderFieldsKey`)
 - 开放 API 没有进度同步接口,进度只存本地(Documents 下归档)
 - `POST /open-api/v1/downloads` 会真的在服务端排队下载,调试时别碰
@@ -55,7 +49,7 @@ Base:`https://audio.959935291.xyz:899`,认证 `Authorization: Bearer <token>`(`x
 - v2.4(2026-10-25):页头高度留 48pt 给分段条(不再压简介)、关闭队列时工具条同步滑出、播放页 ⋯ 改自绘深色面板
 - v2.5(2026-10-25):分类筛选保留"标题完全命中"的结果(硬过滤会把目标书滤掉)
 - v2.6(2026-10-25):「有声书」改为兜底分类——不属于音乐/儿童/相声评书/外语/成长的内容都算有声书(服务端无分类检索接口)
-- 产物:`听书-2.6-unsigned.ipa`(bundle com.leo.audiodown,最新)
+- 产物:未签名 IPA，以 GitHub Actions artifact 为准（不再提交进仓库）
 
 ## 待办
 - 分类浏览(需服务端支持)

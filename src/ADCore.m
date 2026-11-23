@@ -1,8 +1,39 @@
 #import "AD.h"
+#import <Security/Security.h>
 
 static NSString *ADPref(NSString *k, NSString *d) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
     return v.length ? v : d;
+}
+
+// ── API token 存 Keychain（不再明文存 NSUserDefaults）──
+static NSString * const ADTokenService = @"com.leo.audiodown.token";
+static NSString * const ADTokenAccount = @"audiodown-api-token";
+
+static NSDictionary *ADTokenQuery(void) {
+    return @{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+             (__bridge id)kSecAttrService: ADTokenService,
+             (__bridge id)kSecAttrAccount: ADTokenAccount};
+}
+static NSString *ADKeychainTokenGet(void) {
+    NSMutableDictionary *q = [ADTokenQuery() mutableCopy];
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef out = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &out) != errSecSuccess || !out) return nil;
+    NSData *d = (__bridge_transfer NSData *)out;
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+static void ADKeychainTokenSet(NSString *token) {
+    if (!token.length) { SecItemDelete((__bridge CFDictionaryRef)ADTokenQuery()); return; }
+    NSData *d = [token dataUsingEncoding:NSUTF8StringEncoding];
+    OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)ADTokenQuery(),
+                                (__bridge CFDictionaryRef)@{(__bridge id)kSecValueData: d});
+    if (st == errSecItemNotFound) {
+        NSMutableDictionary *add = [ADTokenQuery() mutableCopy];
+        add[(__bridge id)kSecValueData] = d;
+        SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    }
 }
 
 @implementation ADConfig
@@ -13,12 +44,26 @@ static NSString *ADPref(NSString *k, NSString *d) {
 }
 - (void)load {
     _baseURL = ADPref(@"ad.base", @"https://audio.959935291.xyz:899");
-    _token = ADPref(@"ad.token", @"");
+    NSString *kc = ADKeychainTokenGet();
+    if (kc.length) {
+        _token = kc;
+        // Keychain 已有值时，清掉可能残留的旧明文
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ad.token"];
+    } else {
+        // 一次性迁移：旧版本把 token 明文存在 defaults 里，搬进 Keychain 后删除明文
+        NSString *legacy = [[NSUserDefaults standardUserDefaults] stringForKey:@"ad.token"];
+        if (legacy.length) {
+            ADKeychainTokenSet(legacy);
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"ad.token"];
+        }
+        _token = legacy ?: @"";
+    }
 }
 - (void)save {
     NSUserDefaults *u = NSUserDefaults.standardUserDefaults;
     [u setObject:_baseURL forKey:@"ad.base"];
-    [u setObject:_token forKey:@"ad.token"];
+    ADKeychainTokenSet(_token);
+    [u removeObjectForKey:@"ad.token"];   // token 只进 Keychain，defaults 里不留明文
 }
 - (NSDictionary *)headers {
     NSMutableDictionary *h = [NSMutableDictionary dictionary];
