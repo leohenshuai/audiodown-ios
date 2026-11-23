@@ -1,5 +1,7 @@
 #import "AD.h"
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <objc/runtime.h>
 
 static NSString *ADPref(NSString *k, NSString *d) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
@@ -190,6 +192,8 @@ id ADUnarchive(NSData *data, NSSet *classes) {
     NSMutableSet<NSString *> *_pin;
     NSMutableArray<NSDictionary *> *_bm;
     NSMutableDictionary<NSString *, NSDictionary *> *_skip;   // albumId → @{@"h":@(片头秒), @"t":@(片尾秒)}
+    NSTimer *_progressTimer;                                  // 进度类数据防抖落盘
+    BOOL _posDirty, _lastDirty, _infoDirty;
 }
 + (instancetype)shared {
     static ADStore *s; static dispatch_once_t once;
@@ -248,18 +252,40 @@ id ADUnarchive(NSData *data, NSSet *classes) {
 - (NSArray<NSDictionary *> *)bookmarks { return _bm; }
 - (void)addBookmark:(NSDictionary *)bm { if (bm) { [_bm insertObject:bm atIndex:0]; [self save]; } }
 - (void)removeBookmark:(NSDictionary *)bm { [_bm removeObject:bm]; [self save]; }
+- (void)saveOne:(id)obj name:(NSString *)n {
+    [[NSKeyedArchiver archivedDataWithRootObject:obj requiringSecureCoding:NO error:nil] writeToFile:[self path:n] atomically:YES];
+}
+- (void)savePos { [self saveOne:_pos name:@"pos.dat"]; }
+- (void)saveLast { [self saveOne:_last name:@"last.dat"]; }
+- (void)saveInfo { [self saveOne:_info name:@"info.dat"]; }
+// 播放进度类（pos/last/info）播放中每 0.7s 都在变：只标脏，10 秒合并落盘一次各自的文件，
+// 不再每 tick 全量写 11 个文件。进度丢失窗口 ≤10 秒；退后台时 main.m 调全量 save 兜底。
+- (void)markProgressDirty:(char)which {
+    if (which == 'p') _posDirty = YES; else if (which == 'l') _lastDirty = YES; else _infoDirty = YES;
+    if (_progressTimer) return;
+    __weak typeof(self) w = self;
+    _progressTimer = [NSTimer scheduledTimerWithTimeInterval:10 repeats:NO block:^(NSTimer *t) { [w flushProgress]; }];
+}
+- (void)flushProgress {
+    [_progressTimer invalidate]; _progressTimer = nil;
+    if (_posDirty) { _posDirty = NO; [self savePos]; }
+    if (_lastDirty) { _lastDirty = NO; [self saveLast]; }
+    if (_infoDirty) { _infoDirty = NO; [self saveInfo]; }
+}
 - (void)save {
-    [[NSKeyedArchiver archivedDataWithRootObject:_fav requiringSecureCoding:NO error:nil] writeToFile:[self path:@"fav.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_hist requiringSecureCoding:NO error:nil] writeToFile:[self path:@"hist.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_pos requiringSecureCoding:NO error:nil] writeToFile:[self path:@"pos.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_last requiringSecureCoding:NO error:nil] writeToFile:[self path:@"last.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_info requiringSecureCoding:NO error:nil] writeToFile:[self path:@"info.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_done requiringSecureCoding:NO error:nil] writeToFile:[self path:@"done.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_doneAlbums requiringSecureCoding:NO error:nil] writeToFile:[self path:@"donealbums.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_want requiringSecureCoding:NO error:nil] writeToFile:[self path:@"want.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_pin requiringSecureCoding:NO error:nil] writeToFile:[self path:@"pin.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:_bm requiringSecureCoding:NO error:nil] writeToFile:[self path:@"bm.dat"] atomically:YES];
-    [[NSKeyedArchiver archivedDataWithRootObject:(_skip ?: @{}) requiringSecureCoding:NO error:nil] writeToFile:[self path:@"skip.dat"] atomically:YES];
+    [_progressTimer invalidate]; _progressTimer = nil;
+    _posDirty = _lastDirty = _infoDirty = NO;   // 下面全量写会把进度一并落盘
+    [self saveOne:_fav name:@"fav.dat"];
+    [self saveOne:_hist name:@"hist.dat"];
+    [self saveOne:_pos name:@"pos.dat"];
+    [self saveOne:_last name:@"last.dat"];
+    [self saveOne:_info name:@"info.dat"];
+    [self saveOne:_done name:@"done.dat"];
+    [self saveOne:_doneAlbums name:@"donealbums.dat"];
+    [self saveOne:_want name:@"want.dat"];
+    [self saveOne:_pin name:@"pin.dat"];
+    [self saveOne:_bm name:@"bm.dat"];
+    [self saveOne:(_skip ?: @{}) name:@"skip.dat"];
 }
 - (NSArray<ADAlbum *> *)favorites { return _fav; }
 - (NSArray<ADAlbum *> *)history { return _hist; }
@@ -308,7 +334,7 @@ id ADUnarchive(NSData *data, NSSet *classes) {
     return albumId.length && [_doneAlbums containsObject:albumId];
 }
 
-- (void)setPosition:(double)sec for:(NSString *)trackId { if (trackId) _pos[trackId] = @(sec); [self save]; }
+- (void)setPosition:(double)sec for:(NSString *)trackId { if (trackId) { _pos[trackId] = @(sec); [self markProgressDirty:'p']; } }
 - (NSArray<ADAlbum *> *)wants { return _want; }
 - (BOOL)isWanted:(NSString *)albumId {
     for (ADAlbum *a in _want) if ([a.albumId isEqualToString:albumId]) return YES;
@@ -340,13 +366,11 @@ id ADUnarchive(NSData *data, NSSet *classes) {
 }
 - (void)setLastInfo:(NSDictionary *)info album:(NSString *)albumId {
     BOOL fresh = (albumId && !_info[albumId]);
-    if (albumId && info) _info[albumId] = info;
-    [self save];
+    if (albumId && info) { _info[albumId] = info; [self markProgressDirty:'i']; }
     if (fresh) [NSNotificationCenter.defaultCenter postNotificationName:@"ADContinueChanged" object:nil];
 }
 - (void)setLastTrack:(NSString *)trackId album:(NSString *)albumId {
-    if (albumId && trackId) _last[albumId] = trackId;
-    [self save];
+    if (albumId && trackId) { _last[albumId] = trackId; [self markProgressDirty:'l']; }
 }
 
 // ── 跳过片头片尾 ────────────────────────────────
@@ -463,50 +487,108 @@ static NSCache *ADCoverCache(void) {
     return cache;
 }
 + (void)purgeMemoryCaches { [ADCoverCache() removeAllObjects]; }
+
+// 磁盘文件名改用 URL 的 SHA1，避免 url.hash 碰撞串图/覆盖（旧 hash 命名的缓存不再命中，自然淘汰）
++ (NSString *)coverPath:(NSString *)url {
+    const char *s = url.UTF8String ?: "";
+    unsigned char digest[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(s, (CC_LONG)strlen(s), digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return [[self coverDir] stringByAppendingPathComponent:[hex stringByAppendingString:@".jpg"]];
+}
+
+// 磁盘缓存上限约 50MB：超限按修改时间从旧到新删（后台队列执行，不挡界面）
++ (void)trimCoverDiskCache {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *dir = [self coverDir];
+        NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
+        unsigned long long total = 0;
+        for (NSString *n in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+            NSString *p = [dir stringByAppendingPathComponent:n];
+            NSDictionary *a = [fm attributesOfItemAtPath:p error:nil];
+            if (![a[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+            total += [a fileSize];
+            [files addObject:@{@"p": p, @"s": @([a fileSize]), @"d": [a fileModificationDate] ?: NSDate.distantPast}];
+        }
+        const unsigned long long cap = 50ULL * 1024 * 1024;
+        if (total <= cap) return;
+        [files sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"d"] compare:y[@"d"]]; }];
+        for (NSDictionary *f in files) {
+            if (total <= cap) break;
+            if ([fm removeItemAtPath:f[@"p"] error:nil]) total -= [f[@"s"] unsignedLongLongValue];
+        }
+    });
+}
+
+// 同 URL 在途合并：只发一个网络请求，多处等同一结果（仿 ADApi 的 inflight 写法）
+static NSMutableDictionary<NSString *, NSMutableArray<void (^)(UIImage *)> *> *ADCoverInflight(void) {
+    static NSMutableDictionary *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [NSMutableDictionary dictionary]; });
+    return d;
+}
++ (void)fetchCover:(NSString *)url resolved:(NSURL *)u done:(void (^)(UIImage *img))done {
+    NSMutableDictionary *inflight = ADCoverInflight();
+    @synchronized (inflight) {
+        NSMutableArray *waiters = inflight[url];
+        if (waiters) { [waiters addObject:[done copy]]; return; }
+        inflight[url] = [NSMutableArray arrayWithObject:[done copy]];
+    }
+    NSString *path = [self coverPath:url];
+    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
+        NSHTTPURLResponse *hr = [r isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)r : nil;
+        BOOL ok2xx = !hr || (hr.statusCode >= 200 && hr.statusCode < 300);
+        UIImage *img = (data.length && ok2xx) ? [UIImage imageWithData:data] : nil;   // 只收 2xx 且能解码的图
+        if (img) {
+            [ADCoverCache() setObject:img forKey:url cost:ADImgCost(img)];
+            [data writeToFile:path atomically:YES];
+            [self trimCoverDiskCache];
+        }
+        NSArray *waiters;
+        @synchronized (inflight) { waiters = inflight[url]; [inflight removeObjectForKey:url]; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (void (^w)(UIImage *) in waiters) w(img);
+        });
+    }] resume];
+}
+
 // 不依赖图片视图取封面:内存 → 磁盘 → 网络,回调在主线程
 + (void)coverImage:(NSString *)url done:(void (^)(UIImage *img))done {
     if (!url.length) { done(nil); return; }
     UIImage *hit = [ADCoverCache() objectForKey:url];
     if (hit) { done(hit); return; }
-    NSString *path = [[self coverDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%lu.jpg", (unsigned long)url.hash]];
-    UIImage *disk = [UIImage imageWithContentsOfFile:path];
+    UIImage *disk = [UIImage imageWithContentsOfFile:[self coverPath:url]];
     if (disk) { [ADCoverCache() setObject:disk forKey:url cost:ADImgCost(disk)]; done(disk); return; }
     NSURL *u = [url hasPrefix:@"http"] ? [NSURL URLWithString:url] : [NSURL URLWithString:[[ADConfig shared] url:url]];
     if (!u) { done(nil); return; }
-    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-        UIImage *img = data.length ? [UIImage imageWithData:data] : nil;
-        if (img) { [ADCoverCache() setObject:img forKey:url cost:ADImgCost(img)]; [data writeToFile:path atomically:YES]; }
-        dispatch_async(dispatch_get_main_queue(), ^{ done(img); });
-    }] resume];
+    [self fetchCover:url resolved:u done:done];
 }
+
+static const void *kADCoverURLKey = &kADCoverURLKey;   // 图位当前要的 URL（关联对象），防 cell 复用串图
 + (void)cover:(UIImageView *)iv url:(NSString *)url {
     iv.contentMode = UIViewContentModeScaleAspectFill;
     iv.clipsToBounds = YES;
     iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
     iv.image = nil;
+    objc_setAssociatedObject(iv, kADCoverURLKey, url, OBJC_ASSOCIATION_COPY_NONATOMIC);
     if (!url.length) return;
     NSURL *u = [url hasPrefix:@"http"] ? [NSURL URLWithString:url] : [NSURL URLWithString:[[ADConfig shared] url:url]];
     if (!u) return;
     NSCache *cache = ADCoverCache();
     UIImage *hit = [cache objectForKey:url];
     if (hit) { iv.image = hit; [self togglePlaceholder:iv hidden:YES]; return; }
-    NSString *path = [[self coverDir] stringByAppendingPathComponent:
-                      [NSString stringWithFormat:@"%lu.jpg", (unsigned long)url.hash]];
-    UIImage *disk = [UIImage imageWithContentsOfFile:path];
+    UIImage *disk = [UIImage imageWithContentsOfFile:[self coverPath:url]];
     if (disk) { [self togglePlaceholder:iv hidden:YES];
         [cache setObject:disk forKey:url cost:ADImgCost(disk)];
         iv.image = disk;
         return;
     }
-    [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-        UIImage *img = data.length ? [UIImage imageWithData:data] : nil;
+    [self fetchCover:url resolved:u done:^(UIImage *img) {
         if (!img) return;
-        [cache setObject:img forKey:url cost:ADImgCost(img)];
-        [data writeToFile:path atomically:YES];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            iv.image = img;
-            [self togglePlaceholder:iv hidden:YES];
-        });
-    }] resume];
+        if (![objc_getAssociatedObject(iv, kADCoverURLKey) isEqualToString:url]) return;   // 图位已换内容，丢弃这张
+        iv.image = img;
+        [self togglePlaceholder:iv hidden:YES];
+    }];
 }
 @end
