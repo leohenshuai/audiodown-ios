@@ -1,5 +1,7 @@
 #import "AD.h"
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <objc/runtime.h>
 
 static NSString *ADPref(NSString *k, NSString *d) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:k];
@@ -346,34 +348,78 @@ static double ADNum(id o, NSString *k) {
     return d;
 }
 
+// 封面 URL 标记（associated object）：cell 复用后回调赋值前校验，防串图
+static char ADCoverURLKey;
+static NSString *ADCoverSHA1(NSString *s) {
+    NSData *in = [s dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char out[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(in.bytes, (CC_LONG)in.length, out);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", out[i]];
+    return hex;
+}
+// 磁盘封面总量上限：超过约 50MB 时按修改时间从旧到新删
++ (void)trimCoverCache {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [self coverDir];
+    NSMutableArray *files = [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+        NSString *p = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+        if (!attr) continue;
+        total += attr.fileSize;
+        [files addObject:@{@"p": p, @"d": attr.fileModificationDate ?: [NSDate distantPast], @"s": @(attr.fileSize)}];
+    }
+    if (total <= 50ULL * 1024 * 1024) return;
+    [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"d"] compare:b[@"d"]]; }];
+    for (NSDictionary *e in files) {
+        if (total <= 50ULL * 1024 * 1024) break;
+        if ([fm removeItemAtPath:e[@"p"] error:nil]) total -= [e[@"s"] unsignedLongLongValue];
+    }
+}
+
 + (void)cover:(UIImageView *)iv url:(NSString *)url {
     iv.contentMode = UIViewContentModeScaleAspectFill;
     iv.clipsToBounds = YES;
     iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
     iv.image = nil;
+    objc_setAssociatedObject(iv, &ADCoverURLKey, url ?: @"", OBJC_ASSOCIATION_COPY_NONATOMIC);
     if (!url.length) return;
     NSURL *u = [url hasPrefix:@"http"] ? [NSURL URLWithString:url] : [NSURL URLWithString:[[ADConfig shared] url:url]];
     if (!u) return;
-    static NSCache *cache; static dispatch_once_t once;
-    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 400; });
+    static NSCache *cache; static NSMutableDictionary *inflight; static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSCache new]; cache.countLimit = 400; inflight = [NSMutableDictionary dictionary]; });
     UIImage *hit = [cache objectForKey:url];
     if (hit) { iv.image = hit; [self togglePlaceholder:iv hidden:YES]; return; }
-    NSString *path = [[self coverDir] stringByAppendingPathComponent:
-                      [NSString stringWithFormat:@"%lu.jpg", (unsigned long)url.hash]];
+    // 磁盘文件名改用 URL 的 SHA1（旧实现用 url.hash，会碰撞串图且不稳定；旧文件会被上限清理逐步淘汰）
+    NSString *path = [[self coverDir] stringByAppendingPathComponent:[ADCoverSHA1(url) stringByAppendingString:@".jpg"]];
     UIImage *disk = [UIImage imageWithContentsOfFile:path];
     if (disk) { [self togglePlaceholder:iv hidden:YES];
         [cache setObject:disk forKey:url];
         iv.image = disk;
         return;
     }
+    // 同 URL 在途请求合并：后来者只登记等待，不再重复发请求
+    NSMutableArray *waiters = inflight[url];
+    if (waiters) { [waiters addObject:iv]; return; }
+    inflight[url] = [NSMutableArray arrayWithObject:iv];
     [[[NSURLSession sharedSession] dataTaskWithURL:u completionHandler:^(NSData *data, NSURLResponse *r, NSError *e) {
-        UIImage *img = data.length ? [UIImage imageWithData:data] : nil;
-        if (!img) return;
+        NSInteger code = [(NSHTTPURLResponse *)r statusCode];
+        UIImage *img = (code >= 200 && code < 300 && data.length) ? [UIImage imageWithData:data] : nil;
+        NSArray *targets = nil;
+        @synchronized (inflight) { targets = [inflight[url] copy]; [inflight removeObjectForKey:url]; }
+        if (!img) return;   // 状态不对或解码失败：不落盘、不赋值
         [cache setObject:img forKey:url];
         [data writeToFile:path atomically:YES];
+        [self trimCoverCache];
         dispatch_async(dispatch_get_main_queue(), ^{
-            iv.image = img;
-            [self togglePlaceholder:iv hidden:YES];
+            for (UIImageView *v in targets) {
+                // 赋值前校验标记：imageView 已被复用去显示别的 URL 时跳过
+                if (![[objc_getAssociatedObject(v, &ADCoverURLKey) description] isEqualToString:url]) continue;
+                v.image = img;
+                [self togglePlaceholder:v hidden:YES];
+            }
         });
     }] resume];
 }
