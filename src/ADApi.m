@@ -87,15 +87,18 @@ static void ADCacheSet(NSString *key, id json) {
     }] resume];
 }
 
-// 带缓存的 GET：先给缓存，再给网络结果
+// 带缓存的 GET：每个请求只回调一次。
+// 旧实现先回调缓存、网络回来再回调一次，调用方按单次回调写，导致搜索重复 append/page 多加、
+// 专辑页重复 loadTracks、发现页重复 build。新语义：优先网络结果（成功只回调一次并回写缓存）；
+// 网络失败时才用缓存兜底回调一次（cached=YES 且带 err，界面可提示离线），无缓存则回调错误一次。
+// 代价：不再先用缓存秒开渲染，首屏要等网络或失败兜底。
 - (void)cachedGET:(NSString *)path key:(NSString *)key done:(void (^)(id json, BOOL cached, NSString *err))cb {
-    NSTimeInterval age = 0;
-    id cached = ADCacheGet(key, &age);
-    if (cached) cb(cached, YES, nil);
     [self JSON:path method:@"GET" body:nil done:^(id json, NSString *err) {
         if (!err && json) { ADCacheSet(key, json); cb(json, NO, nil); return; }
-        if (!cached) cb(nil, NO, err);
-        else cb(cached, YES, err);   // 有缓存时把错误一并带回去，界面可提示离线
+        NSTimeInterval age = 0;
+        id cached = ADCacheGet(key, &age);
+        if (cached) cb(cached, YES, err);
+        else cb(nil, NO, err);
     }];
 }
 

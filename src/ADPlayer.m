@@ -8,6 +8,7 @@
 @property (nonatomic, strong) AVPlayer *player;
 @property (nonatomic, strong) id ticker;
 @property (nonatomic, assign) BOOL resolving;
+@property (nonatomic, assign) NSInteger resolveSeq;   // 切集请求序号：只有最新序号的回调才生效
 @end
 
 @implementation ADPlayer
@@ -62,6 +63,8 @@
         if ([NSFileManager.defaultManager fileExistsAtPath:pp]) local = [NSURL fileURLWithPath:pp];
     }
     if (local) {
+        self.resolveSeq += 1;   // 本地直接播放时，让在途的在线解析回调作废
+        self.resolving = NO;
         [self startWithURL:local.absoluteString headers:@{} track:t];
         return;
     }
@@ -142,12 +145,11 @@
     }
 }
 
-- (void)resolveAndPlay:(ADTrack *)t attempt:(NSInteger)attempt {
-    if (_resolving) return;
-    _resolving = YES;
+- (void)resolveAndPlay:(ADTrack *)t attempt:(NSInteger)attempt seq:(NSInteger)seq {
     __weak typeof(self) w = self;
     [[ADApi shared] playURLOf:t done:^(NSString *url, NSDictionary *headers, NSString *err) {
         __strong typeof(w) self = w; if (!self) return;
+        if (seq != self.resolveSeq) return;   // 已切到别的集，旧回调直接丢弃
         if (!url) {
             self.resolving = NO;
             self.statusText = err ?: @"无法播放";
@@ -155,7 +157,7 @@
             return;
         }
         if ([err isEqualToString:@"WAIT"]) {
-            // 番茄源需要先下载，轮询到就绪
+            // 番茄源需要先下载，轮询到就绪（轮询也带序号，切集后自动停）
             if (attempt > 40) {
                 self.resolving = NO;
                 self.statusText = @"音频还在准备，稍后会自动开始";
@@ -164,14 +166,21 @@
             }
             self.statusText = @"音频准备中…";
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                self.resolving = NO;
-                [self resolveAndPlay:t attempt:attempt + 1];
+                if (seq != self.resolveSeq) return;
+                [self resolveAndPlay:t attempt:attempt + 1 seq:seq];
             });
             return;
         }
         self.resolving = NO;
         [self startWithURL:url headers:headers track:t];
     }];
+}
+
+- (void)resolveAndPlay:(ADTrack *)t attempt:(NSInteger)attempt {
+    // 新的切集请求不再被 _resolving 吞掉：每次递增序号，旧请求回调自动作废
+    NSInteger seq = ++self.resolveSeq;
+    self.resolving = YES;
+    [self resolveAndPlay:t attempt:attempt seq:seq];
 }
 
 - (void)startWithURL:(NSString *)url headers:(NSDictionary *)headers track:(ADTrack *)t {
