@@ -18,14 +18,10 @@
 @property (nonatomic, assign) NSInteger openSeq;
 @property (nonatomic, assign) CFTimeInterval resolveT;   // 进入 resolving 的时刻,兜底用
 @property (nonatomic, assign) BOOL retriedItem;
-// 被别的 App 抢走音频后,系统可能拖几秒才发"打断结束"。这里自己盯着:
-// 每 0.25 秒看一次还有没有别的音频在放,没有了就立刻接上,不等那条通知。
-@property (nonatomic, strong) NSTimer *eagerTimer;
-@property (nonatomic, assign) NSInteger eagerTicks;            // 心跳计数,用来每 2 秒记一次状态
-@property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;   // 盯梢期间申请后台时间,别被系统冻住
-// 被打断前是否在播:打断一来必须 pause,状态会丢;结束时要靠它决定是否恢复
-@property (nonatomic, assign) BOOL playedBeforeInterruption;
-@property (nonatomic, assign) CFAbsoluteTime interruptionAt;   // 打断开始的时刻,用来算空窗时长
+@property (nonatomic, assign) NSUInteger playbackRequest;
+@property (nonatomic, assign) BOOL playbackRequested;
+@property (nonatomic, assign) BOOL interruptedPlayback;
+@property (nonatomic, assign) CFAbsoluteTime interruptionAt;
 // 播放队列补全：专辑页只加载了前几十集时，播放器自己把后面的目录补齐，
 // 否则队列的「倒序」「快速选集」「缓存整本」都只能看到前 50 集。
 @property (nonatomic, assign) BOOL filling;
@@ -59,7 +55,6 @@
     [s setActive:YES error:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(interrupted:) name:AVAudioSessionInterruptionNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(routeChanged:) name:AVAudioSessionRouteChangeNotification object:nil];
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(appBecameActive) name:UIApplicationDidBecomeActiveNotification object:nil];
     [self remoteCommands];
     [NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tickSleep) userInfo:nil repeats:YES];
 }
@@ -76,14 +71,9 @@
     _album = album;
     _tracks = tracks ?: @[];
     [[ADStore shared] touchHistory:album];
-    NSInteger start = index;
-    NSString *last = [[ADStore shared] lastTrackOf:album.albumId];
-    if (index <= 0 && last.length) {
-        for (NSInteger i = 0; i < (NSInteger)_tracks.count; i++) {
-            if ([_tracks[i].trackId isEqualToString:last]) { start = i; break; }
-        }
-    }
-    [self playAt:start];
+    self.episodeBase = 0;
+    self.trackPageSize = 50;
+    [self playAt:index];
     [self ensureFullQueue];
 }
 
@@ -155,17 +145,15 @@
     if (_album && [_album.albumId isEqualToString:album.albumId] && _tracks.count) {
         for (NSInteger i = 0; i < (NSInteger)_tracks.count; i++) {
             if ([_tracks[i].trackId isEqualToString:trackId]) {
-                if (play) { if (trackId) [[ADStore shared] setPosition:sec for:trackId]; [self playAt:i]; }
+                if (play) { if (sec > 0) [[ADStore shared] setPosition:sec for:trackId]; [self playAt:i]; }
                 return;
             }
         }
     }
-    // 要载入目录才能定位：切到别的书时先把旧书静音，别让它在加载期间继续出声
-    if (play && (!_album || ![_album.albumId isEqualToString:album.albumId])) {
-        [_player pause];
-        self.resolveSeq += 1;                  // 作废在飞的取地址请求
-        self.resolving = YES; self.resolveT = CACurrentMediaTime();
-    }
+    // 新的定位请求先解除旧播放器条目的身份，再等目录或本地章节。
+    [self pause];
+    [_player replaceCurrentItemWithPlayerItem:nil];
+    if (play) { self.resolving = YES; self.resolveT = CACurrentMediaTime(); }
     // 用户连点 A 又点 C：给这次载入发个号，回来时不是最新的就丢掉
     self.openSeq += 1;
     NSInteger myOpen = self.openSeq;
@@ -173,11 +161,18 @@
     // 第 1490 集以前要先把 30 页(每页 5 秒)顺序拉完才出声，用户看到的就是"点了没反应"。
     if (trackId.length && album.albumId.length) {
         NSDictionary *info = [[ADStore shared] lastInfoOf:album.albumId];
-        ADTrack *t = [ADTrack new];
-        t.trackId = trackId;
-        t.albumId = album.albumId;
-        t.provider = album.provider;
-        t.title = info[@"title"] ?: @"";
+        ADTrack *t = nil;
+        ADTask *download = [[ADDownloader shared] taskForAlbum:album.albumId];
+        for (ADTrack *candidate in download.tracks) {
+            if ([candidate.trackId isEqualToString:trackId]) { t = candidate; break; }
+        }
+        if (!t) {
+            t = [ADTrack new];
+            t.trackId = trackId;
+            t.albumId = album.albumId;
+            t.provider = album.provider;
+            t.title = info[@"title"] ?: @"";
+        }
         self.album = album;
         self.tracks = @[t];
         self.index = 0;
@@ -248,6 +243,10 @@
 - (void)playAt:(NSInteger)index {
     if (index < 0 || index >= (NSInteger)_tracks.count) return;
     self.openSeq += 1;                         // 新的播放请求:作废还在载入目录的 openAlbum
+    self.resolveSeq += 1;
+    self.playbackRequest += 1;
+    self.playbackRequested = YES;
+    self.interruptedPlayback = NO;
     // 先掐掉旧音频：取地址要几秒，这段时间里不能让上一本的声音继续放。
     // 清掉 currentItem 之后 toggle 会走 playAt 重来，而不是去暂停一段已经过期的音频。
     [_player pause];
@@ -370,7 +369,7 @@
     __weak typeof(self) w = self;
     [[ADApi shared] playURLOf:t done:^(NSString *url, NSDictionary *headers, NSString *err) {
         __strong typeof(w) self = w; if (!self) return;
-        if (seq != self.resolveSeq) return;          // 已被后来的请求取代
+        if (seq != self.resolveSeq || !self.playbackRequested) return;
         ADLogTag(@"PLAY", @"取地址%@ %@ %@", url ? @"成功" : @"失败", t.title ?: @"", url ? @"" : (err ?: @""));
         if (!url) {
             // 取地址失败（超时 / 服务端 5xx）先自己重试一次，别直接甩错误
@@ -378,21 +377,23 @@
                 self.statusText = @"获取音频失败，正在重试…";
                 [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    __strong typeof(w) s = w; if (!s) return;
+                    __strong typeof(w) s = w; if (!s || seq != s.resolveSeq) return;
                     [s resolveAndPlay:t attempt:attempt + 1];
                 });
                 return;
             }
             self.statusText = err ?: @"无法播放";
             self.resolving = NO;
+            self.playbackRequested = NO;
             [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
             return;
         }
         if ([err isEqualToString:@"WAIT"]) {
             // 番茄源需要先下载，轮询到就绪
             if (attempt > 40) {
-                self.statusText = @"音频还在准备，稍后会自动开始";
+                self.statusText = @"音频还在准备，请稍后重试";
                 self.resolving = NO;
+                self.playbackRequested = NO;
                 [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
                 return;
             }
@@ -437,7 +438,7 @@
     if (_ticker) [_player removeTimeObserver:_ticker];
     __weak typeof(self) w = self;
     _ticker = [_player addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(0.7, 600) queue:dispatch_get_main_queue() usingBlock:^(CMTime time) {
-        __strong typeof(w) self = w; if (!self) return;
+        __strong typeof(w) self = w; if (!self || self.player.currentItem != item) return;
         [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerTick" object:nil];
         [self refreshNowPlayingIfNeeded];
         double sec = CMTimeGetSeconds(time);
@@ -486,7 +487,11 @@
 }
 
 - (void)failed:(NSNotification *)n {
-    if (n.object && n.object != _player.currentItem) return;   // 旧集迟到的失败通知,忽略
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self failed:n]; });
+        return;
+    }
+    if (n.object != _player.currentItem || !self.playbackRequested) return;
     // 音频地址有时效，过期后会 403。先按原集重新取一次地址再报错
     NSError *ferr = n.userInfo[AVPlayerItemFailedToPlayToEndTimeErrorKey];
     ADLogError(@"PLAY", @"✗ 播放失败 第%ld集 %@ (code %ld)", (long)(self.index + self.episodeBase + 1), ferr.localizedDescription ?: @"", (long)ferr.code);
@@ -500,12 +505,17 @@
         return;
     }
     ADLogError(@"PLAY", @"✗ 重试后仍失败,放弃");
+    self.playbackRequested = NO;
     self.statusText = @"加载失败，检查 token 或换一集";
     [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
 }
 
 - (void)itemEnded:(NSNotification *)n {
-    if (n.object && n.object != _player.currentItem) return;   // 旧集迟到的结束通知,忽略
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self itemEnded:n]; });
+        return;
+    }
+    if (n.object != _player.currentItem || !self.playbackRequested) return;
     [self trackFinished];
 }
 
@@ -519,8 +529,7 @@
     }
     if (self.stopAfterChapter) {
         self.stopAfterChapter = NO;
-        [_player pause];
-        [self nowPlaying];
+        [self pause];
         [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
         return;
     }
@@ -535,7 +544,7 @@
     }
     if (_index + 1 < (NSInteger)_tracks.count) [self next];
     else if (mode == 2 && _tracks.count) [self playAt:0];
-    else { [_player pause]; [self nowPlaying]; }
+    else [self pause];
 }
 
 // 后台并行补目录：按 200 集一页，最多 4 张并发；到齐后整队替换，播放不中断
@@ -642,6 +651,7 @@
 }
 
 - (void)toggle {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self toggle]; }); return; }
     // 播放器还没有音频项（刚切书 / 上一个 item 已被清掉）：直接重新开这一集
     if (!_player || _player.currentItem == nil) { if (_tracks.count) [self playAt:_index]; return; }
     // 地址还在取：此时 currentItem 还是旧书的音频，不能拿它来暂停/恢复
@@ -652,16 +662,23 @@
         if (waited > 20 && _tracks.count) [self playAt:_index];
         return;
     }
+    if (_player.rate > 0 || self.interruptedPlayback || self.playbackRequested) { [self pause]; return; }
+    self.playbackRequest += 1;
+    self.playbackRequested = YES;
     // 已经停在结尾（单曲播完 / 拖到最末）：再点播放要从头（片头之后）重新开始，而不是原地不动
     double curT = CMTimeGetSeconds(_player.currentTime), durT = CMTimeGetSeconds(_player.currentItem.duration);
     if (_player.rate == 0 && durT > 0 && !isnan(durT) && curT >= durT - 1.0) {
         ADLogTag(@"PLAY", @"停在结尾,点播放从头重来 第%ld集", (long)(self.index + self.episodeBase + 1));
         double head = [[ADStore shared] skipHeadOf:self.album.albumId];
         self.skipTailFired = NO;
+        NSUInteger request = self.playbackRequest;
+        AVPlayerItem *item = _player.currentItem;
         __weak typeof(self) wr = self;
         [_player seekToTime:CMTimeMakeWithSeconds(head > 0 ? head : 0, 600) toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero completionHandler:^(BOOL f) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(wr) s = wr; if (!s) return;
+                __strong typeof(wr) s = wr;
+                if (!s || request != s.playbackRequest || s.player.currentItem != item) return;
+                if (!f) { s.playbackRequested = NO; return; }
                 [s->_player play]; s->_player.rate = s->_rate; [s nowPlaying];
                 if (s->_album) [[ADStore shared] touchHistory:s->_album];
                 [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
@@ -669,33 +686,34 @@
         }];
         return;
     }
-    if (_player.rate > 0) [self pause];
-    else {
-        ADLogTag(@"PLAY", @"继续播放 第%ld集", (long)(self.index + self.episodeBase + 1));
-        [_player play]; _player.rate = _rate; [self nowPlaying]; if (_album) [[ADStore shared] touchHistory:_album];
-    }
+    ADLogTag(@"PLAY", @"继续播放 第%ld集", (long)(self.index + self.episodeBase + 1));
+    [_player play]; _player.rate = _rate; [self nowPlaying]; if (_album) [[ADStore shared] touchHistory:_album];
 }
 - (void)pause {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self pause]; }); return; }
+    self.playbackRequest += 1;
+    self.playbackRequested = NO;
+    self.interruptedPlayback = NO;
+    self.resolveSeq += 1;
+    self.openSeq += 1;
     ADLogTag(@"PLAY", @"暂停 第%ld集%@", (long)(self.index + self.episodeBase + 1), self.resolving ? @"(取消了还在取的地址)" : @"");
     if (self.resolving) {
         // 取消在飞的取地址，别等它回来又把声音放出来
-        self.resolveSeq += 1;
-        self.openSeq += 1;                     // 目录还在载入时按暂停:载入完成后也不要自动开播
         self.resolving = NO;
         self.statusText = nil;
         [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
     }
     [_player pause];
+    _player.automaticallyWaitsToMinimizeStalling = YES;
     [self nowPlaying];
-    // 用户自己按了暂停(或拔耳机等),就别再"打断结束后自动继续"了
-    self.playedBeforeInterruption = NO;
-    [self stopEager];
 }
 - (void)next {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self next]; }); return; }
     if (self.episodeBase > 0) { [self loadCatalogAround:self.album around:self.episodeBase + 1]; return; }   // 目录还在后台补,先催一下
     if (_index + 1 < (NSInteger)_tracks.count) [self playAt:_index + 1];
 }
 - (void)prev {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self prev]; }); return; }
     if (self.episodeBase > 0) { [self loadCatalogAround:self.album around:MAX(0, self.episodeBase - 1)]; return; }
     double sec = _player ? CMTimeGetSeconds(_player.currentTime) : 0;
     if (sec > 5) { [self seekTo:0]; return; }
@@ -811,8 +829,11 @@
     MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
     __weak typeof(self) w = self;
     [c.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
-        __strong typeof(w) s = w; if (s.isPlaying) return MPRemoteCommandHandlerStatusSuccess;
-        [s toggle]; return MPRemoteCommandHandlerStatusSuccess;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(w) s = w;
+            if (s && !s.playbackRequested && !s.interruptedPlayback) [s toggle];
+        });
+        return MPRemoteCommandHandlerStatusSuccess;
     }];
     [c.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) {
         __strong typeof(w) s = w; [s pause]; return MPRemoteCommandHandlerStatusSuccess;
@@ -840,108 +861,57 @@
     }];
 }
 
-// 打断期间盯着"别的音频还在不在":没了就立刻恢复,不等系统那条"打断结束"通知
-- (void)eagerTick {
-    if (!self.playedBeforeInterruption) { [self stopEager]; return; }
-    AVAudioSession *s = AVAudioSession.sharedInstance;
-    NSTimeInterval waited = CFAbsoluteTimeGetCurrent() - self.interruptionAt;
-    // 每 2 秒记一次状态:用来分辨"别的 App 真在放"和"系统通知迟到"
-    if (self.eagerTicks++ % 8 == 0) {
-        ADLogTag(@"PLAY", @"打断中 %.0f 秒 别的音频在放=%@ 播放器状态=%ld 本App在前台=%@", waited,
-                 s.otherAudioPlaying ? @"是" : @"否", (long)(_player ? _player.timeControlStatus : -1),
-                 UIApplication.sharedApplication.applicationState == UIApplicationStateActive ? @"是" : @"否");
-    }
-    if (s.otherAudioPlaying) return;                       // 别的 App 还在放:别抢
-    NSError *err = nil;
-    if (![s setActive:YES error:&err]) return;             // 还占着音频:下一拍再看
-    ADLogTag(@"PLAY", @"别的音频已停(未等系统通知),提前恢复,空窗 %.2f 秒", waited);
-    [self stopEager];
-    [self tryResumeAfterInterruption:0];
-}
-
-// 回到前台立刻补判一次:后台那段时间系统可能把定时器冻住了
-// 关键:抖音这类 App 退回后台后仍攥着音频会话,系统一直说"别的音频在放",
-// 于是只能等它主动释放(实测等了 30 秒)。用户已经回到阅听了,就该由我们收回音频。
-- (void)appBecameActive {
-    if (!self.playedBeforeInterruption) return;
-    ADLogTag(@"PLAY", @"回到前台,主动收回音频并继续,空窗 %.2f 秒", CFAbsoluteTimeGetCurrent() - self.interruptionAt);
-    NSError *err = nil;
-    if (![[AVAudioSession sharedInstance] setActive:YES error:&err]) {
-        ADLogWarn(@"PLAY", @"回前台收回音频失败(%@),继续盯梢", err.localizedDescription ?: @"未知");
-        [self eagerTick];
-        return;
-    }
-    [self stopEager];
-    [self tryResumeAfterInterruption:0];
-}
-
-- (void)stopEager {
-    [self.eagerTimer invalidate]; self.eagerTimer = nil;
-    if (self.bgTask != 0 && self.bgTask != UIBackgroundTaskInvalid) {
-        [UIApplication.sharedApplication endBackgroundTask:self.bgTask];
-        self.bgTask = UIBackgroundTaskInvalid;
-    }
-}
-
-// 打断恢复:每 0.15 秒「激活会话 + play」一次,直到真的出声(最长 4 秒)
-// 注意不能用 isPlaying 判断:调用 play 后 rate 立刻变正,但可能还在等音频会话或缓冲。
-- (void)tryResumeAfterInterruption:(NSInteger)n {
-    AVPlayer *p = _player;
-    if (!p || !p.currentItem) { if (n == 0 && _tracks.count) [self playAt:_index]; return; }
-    if (p.timeControlStatus == AVPlayerTimeControlStatusPlaying) {
-        ADLogTag(@"PLAY", @"恢复出声,空窗共 %.2f 秒(重试 %ld 次)", CFAbsoluteTimeGetCurrent() - self.interruptionAt, (long)n);
-        [p setRate:_rate];
+// 系统允许恢复后立即尝试。每次重试都绑定到同一次请求和同一个播放器条目。
+- (void)tryResumeAfterInterruption:(NSInteger)attempt request:(NSUInteger)request
+                          albumId:(NSString *)albumId trackId:(NSString *)trackId item:(AVPlayerItem *)item {
+    if (request != self.playbackRequest || !self.playbackRequested ||
+        ![self.album.albumId isEqualToString:albumId] || ![self.current.trackId isEqualToString:trackId] ||
+        _player.currentItem != item) return;
+    if (!item) { [self playAt:_index]; return; }
+    if (_player.timeControlStatus == AVPlayerTimeControlStatusPlaying) {
+        ADLogTag(@"PLAY", @"恢复出声，空窗 %.2f 秒（重试 %ld 次）", CFAbsoluteTimeGetCurrent() - self.interruptionAt, (long)attempt);
+        _player.automaticallyWaitsToMinimizeStalling = YES;
         [self nowPlaying];
-        if (_album) [[ADStore shared] touchHistory:_album];
         [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
         return;
     }
-    if (n >= 26) { ADLogWarn(@"PLAY", @"4 秒内没能恢复出声(timeControlStatus=%ld),留给手动", (long)p.timeControlStatus); return; }
-    NSError *err = nil;
-    BOOL ok = [[AVAudioSession sharedInstance] setActive:YES error:&err];
-    if (!ok && (n == 0 || n % 5 == 0)) ADLogWarn(@"PLAY", @"音频会话还没激活(%@),继续重试", err.localizedDescription ?: @"未知");
-    p.automaticallyWaitsToMinimizeStalling = NO;   // 别等"攒够缓冲再出声"
-    [p play]; p.rate = _rate;
-    __weak typeof(self) w = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w tryResumeAfterInterruption:n + 1]; });
+    if (attempt >= 26) {
+        [self pause];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
+        return;
+    }
+    BOOL activated = [AVAudioSession.sharedInstance setActive:YES error:nil];
+    if (request != self.playbackRequest || !self.playbackRequested) return;
+    if (activated) {
+        _player.automaticallyWaitsToMinimizeStalling = NO;
+        _player.rate = _rate;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [self tryResumeAfterInterruption:attempt + 1 request:request albumId:albumId trackId:trackId item:item];
+    });
 }
 
 - (void)interrupted:(NSNotification *)n {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self interrupted:n]; });
+        return;
+    }
     NSUInteger type = [n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
     if (type == AVAudioSessionInterruptionTypeBegan) {
-        BOOL was = self.isPlaying || self.resolving;
+        BOOL wanted = self.playbackRequested || self.interruptedPlayback;
         self.interruptionAt = CFAbsoluteTimeGetCurrent();
-        ADLogTag(@"PLAY", @"音频被打断%@", was ? @",结束后自动继续" : @"");
-        [self pause];                       // pause 会清掉"自动继续"意图,所以状态要在它之后写
-        self.playedBeforeInterruption = was;
-        if (was) {
-            [self stopEager];
-            self.eagerTicks = 0;
-            // 暂停后 App 会被系统挂起,定时器跟着冻住。申请一段后台时间,盯梢才在后台也跑得动。
-            self.bgTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"interruptWatch" expirationHandler:^{ }];
-            self.eagerTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 target:self selector:@selector(eagerTick) userInfo:nil repeats:YES];
-            [NSRunLoop.mainRunLoop addTimer:self.eagerTimer forMode:NSRunLoopCommonModes];   // 拖动/滚动时也别停
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self stopEager]; });   // 兜底:最多盯 25 秒
-        }
+        [self pause];
+        self.interruptedPlayback = wanted;
+        [NSNotificationCenter.defaultCenter postNotificationName:@"ADPlayerChanged" object:nil];
         return;
     }
-    [self stopEager];
-    NSUInteger opt = [n.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
-    BOOL was = self.playedBeforeInterruption;
-    self.playedBeforeInterruption = NO;
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    double gap = self.interruptionAt > 0 ? now - self.interruptionAt : 0;
-    BOOL suggest = (opt & AVAudioSessionInterruptionOptionShouldResume) != 0;
-    ADLogTag(@"PLAY", @"音频打断结束(%@) 打断前在播=%@ 被打断了 %.2f 秒%@", suggest ? @"系统建议恢复" : @"系统未建议", was ? @"是" : @"否", gap,
-             was ? @",立刻尝试恢复" : @"");
-    if (!was) return;
-    if (_player.timeControlStatus == AVPlayerTimeControlStatusPlaying) {
-        ADLogTag(@"PLAY", @"打断结束通知来晚了,已经在 %.2f 秒时提前恢复", gap);
-        return;
-    }
-    if (!suggest) ADLogWarn(@"PLAY", @"系统未建议恢复,按打断前状态继续");
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
-    [self tryResumeAfterInterruption:0];     // 不等延迟,立刻进轮询
+    BOOL wanted = self.interruptedPlayback;
+    self.interruptedPlayback = NO;
+    NSUInteger options = [n.userInfo[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+    if (!wanted || !(options & AVAudioSessionInterruptionOptionShouldResume)) return;
+    self.playbackRequested = YES;
+    [self tryResumeAfterInterruption:0 request:self.playbackRequest albumId:self.album.albumId
+                           trackId:self.current.trackId item:_player.currentItem];
 }
 
 - (void)routeChanged:(NSNotification *)n {

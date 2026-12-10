@@ -14,8 +14,10 @@ static NSString *ADStateText(ADTask *t, NSInteger local, NSInteger failed) {
     switch (t.state) {
         case ADTaskStateRunning: return @"下载中";
         case ADTaskStateQueued: return @"排队中";
-        case ADTaskStatePaused: return @"已暂停";
-        case ADTaskStateFailed: return [NSString stringWithFormat:@"%ld 集失败", (long)failed];
+        case ADTaskStatePaused: return @"已暂停 · 可继续";
+        case ADTaskStateInterrupted: return @"下载中断 · 可继续";
+        case ADTaskStateWaitingForNetwork: return @"等待网络";
+        case ADTaskStateFailed: return [NSString stringWithFormat:@"%ld 集失败 · 可重试", (long)failed];
         default: return local >= (NSInteger)t.tracks.count ? @"已完成" : @"部分完成";
     }
 }
@@ -23,9 +25,15 @@ static UIColor *ADStateColor(ADTask *t) {
     switch (t.state) {
         case ADTaskStateRunning: return [ADUtil brand];
         case ADTaskStateFailed: return [UIColor systemRedColor];
+        case ADTaskStateWaitingForNetwork: return [UIColor systemOrangeColor];
         case ADTaskStateDone: return [UIColor systemGreenColor];
         default: return [UIColor colorWithWhite:1 alpha:0.55];
     }
+}
+
+static BOOL ADDownloadIsActive(ADTask *task) {
+    return task.state == ADTaskStateRunning || task.state == ADTaskStateQueued ||
+           task.state == ADTaskStateWaitingForNetwork;
 }
 
 @interface ADDLCard : UITableViewCell
@@ -170,7 +178,7 @@ static UIColor *ADStateColor(ADTask *t) {
 - (void)reload {
     NSArray<ADTask *> *tasks = [ADDownloader shared].tasks;
     double bytes = 0; NSInteger eps = 0, running = 0;
-    for (ADTask *t in tasks) { bytes += [[ADDownloader shared] bytesForTask:t]; eps += [[ADDownloader shared] localCountOf:t]; if (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued) running++; }
+    for (ADTask *t in tasks) { bytes += [[ADDownloader shared] bytesForTask:t]; eps += [[ADDownloader shared] localCountOf:t]; if (ADDownloadIsActive(t)) running++; }
     self.sum.text = tasks.count ? [NSString stringWithFormat:@"%ld 本 · %ld 集 · %@%@", (long)tasks.count, (long)eps, ADSize2(bytes), running ? [NSString stringWithFormat:@" · %ld 本进行中", (long)running] : @""] : @"";
     self.empty.hidden = self.emptyIcon.hidden = tasks.count > 0;
     self.allBtn.hidden = tasks.count == 0;
@@ -181,7 +189,7 @@ static UIColor *ADStateColor(ADTask *t) {
 - (void)toggleAll {
     [ADHaptic tap];
     BOOL running = NO;
-    for (ADTask *t in [ADDownloader shared].tasks) if (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued) running = YES;
+    for (ADTask *t in [ADDownloader shared].tasks) if (ADDownloadIsActive(t)) running = YES;
     if (running) [[ADDownloader shared] pauseAll]; else [[ADDownloader shared] resumeAll];
     [self reload];
 }
@@ -210,6 +218,9 @@ static UIColor *ADStateColor(ADTask *t) {
         c.cur.text = name ? [NSString stringWithFormat:@"正在下载：%@ %@", name, dl.currentExpected > 0 ? [NSString stringWithFormat:@"%ld%%", (long)lround(p * 100)] : @"获取地址…"] : @"正在准备…";
         c.cur.textColor = [ADUtil brand];
         if (total > 0) frac = (local + p) / total;
+    } else if (k.state == ADTaskStateWaitingForNetwork) {
+        c.cur.text = @"网络恢复后继续下载";
+        c.cur.textColor = [UIColor systemOrangeColor];
     } else if (failed > 0) {
         c.cur.text = [NSString stringWithFormat:@"%ld 集下载失败，点进去可重试", (long)failed];
         c.cur.textColor = [UIColor systemRedColor];
@@ -219,15 +230,17 @@ static UIColor *ADStateColor(ADTask *t) {
     }
     c.frac = MIN(1, frac);
     c.barFill.backgroundColor = k.state == ADTaskStateDone ? [UIColor systemGreenColor] : [ADUtil brand];
-    BOOL active = (k.state == ADTaskStateRunning || k.state == ADTaskStateQueued);
-    NSString *ic = active ? @"pause.fill" : (local >= total ? @"chevron.right" : (failed ? @"arrow.clockwise" : @"play.fill"));
+    BOOL active = ADDownloadIsActive(k);
+    BOOL complete = k.state == ADTaskStateDone;
+    BOOL retry = k.state == ADTaskStateFailed;
+    NSString *ic = active ? @"pause.fill" : (complete ? @"chevron.right" : (retry ? @"arrow.clockwise" : @"play.fill"));
     [c.action setImage:ADSym(ic, 15, UIImageSymbolWeightBold) forState:UIControlStateNormal];
-    c.action.tintColor = active ? UIColor.whiteColor : (local >= total ? [UIColor colorWithWhite:1 alpha:0.5] : [ADUtil brand]);
+    c.action.tintColor = active ? UIColor.whiteColor : (complete ? [UIColor colorWithWhite:1 alpha:0.5] : [ADUtil brand]);
     __weak typeof(self) w = self;
     c.onAction = ^{
         if (active) [dl pauseTask:k];
-        else if (local >= total) { [w openTask:k]; return; }
-        else if (failed) [dl retryFailed:k];
+        else if (complete) { [w openTask:k]; return; }
+        else if (retry) [dl retryFailed:k];
         else [dl resumeTask:k];
         [w reload];
     };
@@ -488,8 +501,9 @@ static UIColor *ADStateColor(ADTask *t) {
     c.name.text = tr.title;
     BOOL local = [dl hasLocal:tr.trackId];
     BOOL cur = (self.task.state == ADTaskStateRunning && [dl.currentTrackId isEqualToString:tr.trackId]);
-    BOOL failed = !local && [dl isFailed:tr.trackId];
-    BOOL active = (self.task.state == ADTaskStateRunning || self.task.state == ADTaskStateQueued);
+    BOOL failed = [dl isFailed:tr.trackId];
+    BOOL replacing = [self.task.replacementTrackIds containsObject:tr.trackId];
+    BOOL active = ADDownloadIsActive(self.task);
     UIImageSymbolConfiguration *cf = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightMedium];
     c.ring.hidden = YES; c.mark.hidden = NO;
     c.name.textColor = UIColor.whiteColor;
@@ -498,7 +512,7 @@ static UIColor *ADStateColor(ADTask *t) {
         c.mark.image = [UIImage systemImageNamed:on ? @"checkmark.circle.fill" : @"circle" withConfiguration:cf];
         c.mark.tintColor = on ? [ADUtil brand] : [UIColor colorWithWhite:1 alpha:0.4];
     }
-    if (local) {
+    if (local && !replacing) {
         c.sub.text = [NSString stringWithFormat:@"已下载 · %@%@", ADSize2([dl fileSize:tr.trackId]), tr.duration > 0 ? [NSString stringWithFormat:@" · %@", [ADUtil time:tr.duration]] : @""];
         c.sub.textColor = [UIColor colorWithWhite:1 alpha:0.5];
         if (!self.editing2) { c.mark.image = [UIImage systemImageNamed:@"checkmark.circle.fill" withConfiguration:cf]; c.mark.tintColor = [UIColor systemGreenColor]; }
@@ -514,11 +528,13 @@ static UIColor *ADStateColor(ADTask *t) {
             [CATransaction commit];
         }
     } else if (failed) {
-        c.sub.text = @"下载失败 · 左滑重试";
+        c.sub.text = local ? @"重下失败 · 可播放旧音频 · 左滑重试" : @"下载失败 · 左滑重试";
         c.sub.textColor = [UIColor systemRedColor];
         if (!self.editing2) { c.mark.image = [UIImage systemImageNamed:@"exclamationmark.circle.fill" withConfiguration:cf]; c.mark.tintColor = [UIColor systemRedColor]; }
     } else {
-        c.sub.text = active ? @"等待下载" : @"未下载";
+        if (self.task.state == ADTaskStateWaitingForNetwork) c.sub.text = @"等待网络";
+        else if (self.task.state == ADTaskStateInterrupted || self.task.state == ADTaskStatePaused) c.sub.text = @"已暂停 · 可继续";
+        else c.sub.text = active ? @"等待下载" : @"未下载";
         c.sub.textColor = [UIColor colorWithWhite:1 alpha:0.4];
         if (!self.editing2) { c.mark.image = [UIImage systemImageNamed:active ? @"clock" : @"arrow.down.circle" withConfiguration:cf]; c.mark.tintColor = [UIColor colorWithWhite:1 alpha:0.35]; }
     }

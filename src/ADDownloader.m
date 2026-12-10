@@ -1,5 +1,9 @@
 #import "AD.h"
 #import <AVFoundation/AVFoundation.h>
+#import <Network/Network.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
 
 
 @implementation ADTask
@@ -11,6 +15,7 @@
     [c encodeInteger:_done forKey:@"done"]; [c encodeInteger:_failed forKey:@"failed"];
     [c encodeInteger:_state forKey:@"state"]; [c encodeInteger:_cursor forKey:@"cursor"];
     [c encodeDouble:_bytes forKey:@"bytes"];
+    [c encodeObject:_replacementTrackIds forKey:@"replacementTrackIds"];
 }
 - (instancetype)initWithCoder:(NSCoder *)c {
     if ((self = [super init])) {
@@ -20,6 +25,11 @@
         _done = [c decodeIntegerForKey:@"done"]; _failed = [c decodeIntegerForKey:@"failed"];
         _state = [c decodeIntegerForKey:@"state"]; _cursor = [c decodeIntegerForKey:@"cursor"];
         _bytes = [c decodeDoubleForKey:@"bytes"];
+        if ([c containsValueForKey:@"replacementTrackIds"]) {
+            _replacementTrackIds = [c decodeObjectOfClasses:[NSSet setWithObjects:NSSet.class, NSString.class, nil]
+                                                     forKey:@"replacementTrackIds"];
+        }
+        if (!_replacementTrackIds) _replacementTrackIds = [NSSet set];
     }
     return self;
 }
@@ -34,12 +44,21 @@
 // 每集最多重试 2 次，避免一次网络抖动就永久跳过这一集
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *retryMap;
 @property (nonatomic, assign) NSInteger waitCount;
-// 单集进度：正在下的那一集 + 已写入/总字节；失败过的集；gen 用来作废被取消的旧请求
+// 队列和回调身份由主线程维护。委托队列只暂存和验证音频文件。
 @property (nonatomic, copy, readwrite, nullable) NSString *currentTrackId;
 @property (nonatomic, assign, readwrite) double currentWritten, currentExpected;
 @property (nonatomic, strong) NSMutableSet<NSString *> *failedIds;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSData *> *resumeMap;   // 暂停/失败留下的断点数据，按 trackId 存，落盘 resume.dat
-@property (nonatomic, assign) NSInteger gen;
+@property (nonatomic, assign) NSUInteger generation;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDownloadTask *> *resumeCaptures;
+@property (nonatomic, strong) nw_path_monitor_t networkMonitor;
+@property (nonatomic, assign) BOOL networkUnavailable;
+@property (nonatomic, assign) CFTimeInterval lastProgressUpdate;
+- (void)pump;
+- (void)stepTask:(ADTask *)task;
+- (void)expireBackgroundTime;
+- (void)networkChanged:(nw_path_status_t)status;
+- (void)removeStagedDownloads;
 // 切后台时,一集下完到下一集开始之间要联网取地址;用后台任务把这几秒撑住
 @property (nonatomic, assign) UIBackgroundTaskIdentifier bgTask;
 @end
@@ -51,22 +70,30 @@
     dispatch_once(&once, ^{
         d = [ADDownloader new];
         d.retryMap = [NSMutableDictionary dictionary];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ [d fixExtensions]; });
+        d.resumeCaptures = [NSMutableDictionary dictionary];
         NSArray *fa = [NSUserDefaults.standardUserDefaults arrayForKey:@"ad_dl_failed"];
         d.failedIds = fa ? [NSMutableSet setWithArray:fa] : [NSMutableSet set];
         d.bgTask = UIBackgroundTaskInvalid;
         [d load];
         [d loadResumeMap];
-        // 普通会话。试过后台会话:这个下载地址要带 Cookie/Referer,后台会话下请求头没送达,
-        // 服务端回空内容(实测 22 次全是 0 字节)。切后台时靠 beginBackgroundTask 撑住。
-        NSURLSessionConfiguration *c = [NSURLSessionConfiguration defaultSessionConfiguration];
-        c.timeoutIntervalForResource = 24 * 3600;
-        d.session = [NSURLSession sessionWithConfiguration:c delegate:d delegateQueue:nil];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [d reconcile];
-            [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [d reconcile]; }];
-            [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [d holdForBackground]; }];
+        [d removeStagedDownloads];
+
+        // Cookie 和 Referer 继续由普通会话的原始请求携带。
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+        config.timeoutIntervalForResource = 24 * 3600;
+        d.session = [NSURLSession sessionWithConfiguration:config delegate:d delegateQueue:nil];
+
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [d holdForBackground]; }];
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+             object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { [d pump]; }];
+
+        d.networkMonitor = nw_path_monitor_create();
+        nw_path_monitor_set_update_handler(d.networkMonitor, ^(nw_path_t path) {
+            [d networkChanged:nw_path_get_status(path)];
         });
+        nw_path_monitor_set_queue(d.networkMonitor, dispatch_get_main_queue());
+        nw_path_monitor_start(d.networkMonitor);
     });
     return d;
 }
@@ -78,83 +105,48 @@
         [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
     return d;
 }
+- (void)removeStagedDownloads {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *directory = [self audioDir];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:directory error:nil]) {
+        if ([name hasPrefix:@".download-"]) [fm removeItemAtPath:[directory stringByAppendingPathComponent:name] error:nil];
+    }
+}
+
 - (NSString *)listPath {
     NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     return [d stringByAppendingPathComponent:@"downloads.dat"];
 }
 - (void)load {
-    NSSet *set = [NSSet setWithObjects:NSMutableArray.class, NSArray.class, ADTask.class, ADTrack.class, NSString.class, nil];
+    NSSet *set = [NSSet setWithObjects:NSMutableArray.class, NSArray.class, ADTask.class, ADTrack.class, NSSet.class, NSString.class, nil];
     NSData *d = [NSData dataWithContentsOfFile:[self listPath]];
     _tasks = [(d ? ADUnarchive(d, set) : nil) mutableCopy] ?: [NSMutableArray array];
-    // 以前这里把"下载中"一律改成"暂停"。有了后台会话,应用被回收后下载可能还在继续,
-    // 是否真的还在下要查过会话里的任务才知道:见 reconcile。
+    // 普通会话的任务不会跨进程存活。保留游标、下载文件和已保存的断点。
+    BOOL changed = NO;
+    for (ADTask *task in _tasks) {
+        if (task.state == ADTaskStateRunning) {
+            task.state = ADTaskStateInterrupted;
+            changed = YES;
+        }
+    }
+    if (changed) [self save];
 }
 
-// 当前"下载中"的任务;进程被后台事件拉起时 runningTask 还是空的,在这里接上
-- (ADTask *)activeTask {
-    if (self.runningTask) return self.runningTask;
-    for (ADTask *t in _tasks) if (t.state == ADTaskStateRunning) { self.runningTask = t; return t; }
-    return nil;
-}
-
-// 启动/回前台时对一遍账:列表里"下载中"的任务,后台会话里是不是真有一个在下
-- (void)reconcile {
-    if (self.runningTask && self.current) return;            // 本进程里正常在下,不用动
-    __weak typeof(self) w = self;
-    [self.session getTasksWithCompletionHandler:^(NSArray *d, NSArray *u, NSArray<NSURLSessionDownloadTask *> *downloads) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(w) self = w; if (!self) return;
-            if (self.runningTask && self.current) return;
-            ADTask *run = nil;
-            for (ADTask *t in self->_tasks) if (t.state == ADTaskStateRunning) { run = t; break; }
-            NSURLSessionDownloadTask *live = nil;
-            for (NSURLSessionDownloadTask *k in downloads) {
-                if (k.state != NSURLSessionTaskStateRunning && k.state != NSURLSessionTaskStateSuspended) continue;
-                if (!live && run) live = k; else [k cancel];      // 多出来的/没有主人的:取消
-            }
-            if (live && run) {
-                // 接管:应用被回收之后,这一集还在后台下着
-                self.runningTask = run; self.current = live; self.currentTrackId = live.taskDescription; self.resolving = NO;
-                self.currentWritten = (double)live.countOfBytesReceived; self.currentExpected = (double)live.countOfBytesExpectedToReceive;
-                ADLogTag(@"DL", @"接管后台下载 %@ 第%ld/%lu集", run.title ?: @"", (long)run.cursor + 1, (unsigned long)run.tracks.count);
-                [self notify];
-                return;
-            }
-            if (!run) return;
-            if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;   // 后台被拉起:完成事件可能还在路上,先别判死
-            // 前台打开,会话里没有任务:多半是被强退过(强退会取消后台下载)。等 3 秒看有没有迟到的完成事件。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                __strong typeof(w) self = w; if (!self || self.runningTask || self.current) return;
-                for (ADTask *t in self->_tasks) if (t.state == ADTaskStateRunning) {
-                    t.state = ADTaskStatePaused;
-                    ADLogWarn(@"DL", @"上次下载没能在后台继续(可能被强退),已暂停:%@", t.title ?: @"");
-                }
-                [self save]; [self notify];
-            });
-        });
-    }];
-}
-
-// 应用进入后台时,正在下的任务靠后台任务多活一会儿(通常几分钟到约 30 秒,系统说了算)
 - (void)holdForBackground {
-    if (self.runningTask) [self beginBG];
+    if (!self.runningTask || self.bgTask != UIBackgroundTaskInvalid) return;
+    __block UIBackgroundTaskIdentifier token = UIBackgroundTaskInvalid;
+    token = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"ad.dl" expirationHandler:^{
+        if (token == self.bgTask) [self expireBackgroundTime];
+    }];
+    self.bgTask = token;
 }
 
-- (void)beginBG {
-    @synchronized (self) {
-        if (self.bgTask != UIBackgroundTaskInvalid) return;
-        __weak typeof(self) w = self;
-        self.bgTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"ad.dl.chain" expirationHandler:^{ [w endBG]; }];
-    }
-    // 不再设固定 28 秒保险:下载期间要一直撑着,系统到期会走 expirationHandler 自己收回
-}
 - (void)endBG {
-    @synchronized (self) {
-        if (self.bgTask == UIBackgroundTaskInvalid) return;
-        [UIApplication.sharedApplication endBackgroundTask:self.bgTask];
-        self.bgTask = UIBackgroundTaskInvalid;
-    }
+    if (self.bgTask == UIBackgroundTaskInvalid) return;
+    [UIApplication.sharedApplication endBackgroundTask:self.bgTask];
+    self.bgTask = UIBackgroundTaskInvalid;
 }
+
 - (void)save {
     [[NSKeyedArchiver archivedDataWithRootObject:_tasks requiringSecureCoding:NO error:nil] writeToFile:[self listPath] atomically:YES];
 }
@@ -170,17 +162,22 @@
 - (void)saveResumeMap {
     [[NSKeyedArchiver archivedDataWithRootObject:_resumeMap requiringSecureCoding:NO error:nil] writeToFile:[self resumePath] atomically:YES];
 }
-// 暂停当前下载时留断点：恢复时不用整集重下。断点回调回来时若这一集已被接管/已下完就不存，免得留过期断点
-- (void)captureResumeFor:(NSString *)tid task:(NSURLSessionDownloadTask *)task {
-    if (!task || !tid.length) return;
-    __weak typeof(self) w = self;
+// 继续请求可以先入队，等原下载任务交回断点数据后再启动这一集。
+- (void)captureResumeFor:(NSString *)trackId task:(NSURLSessionDownloadTask *)task {
+    if (!task) return;
+    if (!trackId.length) { [task cancel]; return; }
+    self.resumeCaptures[trackId] = task;
     [task cancelByProducingResumeData:^(NSData *data) {
-        __strong typeof(w) self = w; if (!self) return;
-        if (!data.length) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ([self hasLocal:tid] || [self.currentTrackId isEqualToString:tid]) return;
-            self.resumeMap[tid] = data;
-            [self saveResumeMap];
+            if (self.resumeCaptures[trackId] != task) return;
+            [self.resumeCaptures removeObjectForKey:trackId];
+            if (data.length) {
+                self.resumeMap[trackId] = data;
+                [self saveResumeMap];
+            }
+            ADTask *running = self.runningTask;
+            if (running && [self.currentTrackId isEqualToString:trackId]) [self stepTask:running];
+            else [self pump];
         });
     }];
 }
@@ -197,49 +194,58 @@
     if (n >= 8 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') return @"m4a";
     if (n >= 4 && b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C') return @"flac";
     if (n >= 4 && b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S') return @"ogg";
-    if (n >= 4 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F') return @"wav";
+    if (n >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WAVE", 4) == 0) return @"wav";
     return nil;
 }
 + (NSString *)extForFile:(NSString *)path {
     NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
-    NSData *d = [h readDataOfLength:16]; [h closeFile];
+    NSData *d = [h readDataUpToLength:16 error:nil];
+    [h closeFile];
     return [self extForData:d];
 }
 - (NSArray<NSString *> *)exts { return @[@"mp3", @"m4a", @"aac", @"flac", @"ogg", @"wav"]; }
 - (NSString *)pathFor:(NSString *)trackId ext:(NSString *)ext {
     return [[self audioDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", trackId, ext]];
 }
-// 已存在的文件(任意扩展名)；没有时返回 .mp3 路径
-- (NSString *)fileFor:(NSString *)trackId {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    for (NSString *e in [self exts]) { NSString *p = [self pathFor:trackId ext:e]; if ([fm fileExistsAtPath:p]) return p; }
-    return [self pathFor:trackId ext:@"mp3"];
-}
 - (BOOL)hasLocal:(NSString *)trackId {
-    return trackId.length && [NSFileManager.defaultManager fileExistsAtPath:[self fileFor:trackId]];
+    return [self localURL:trackId] != nil;
 }
-// 启动时把旧版本按 .m4a 存下的 MP3 改回正确扩展名
-- (void)fixExtensions {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *dir = [self audioDir];
-    for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil]) {
-        NSString *src = [dir stringByAppendingPathComponent:f];
-        NSString *real = [ADDownloader extForFile:src];
-        if (!real.length || [f.pathExtension.lowercaseString isEqualToString:real]) continue;
-        NSString *dst = [[src stringByDeletingPathExtension] stringByAppendingPathExtension:real];
-        [fm removeItemAtPath:dst error:nil];
-        [fm moveItemAtPath:src toPath:dst error:nil];
+
+- (void)deleteFilesFor:(NSString *)trackId {
+    for (NSString *ext in [self exts]) {
+        [NSFileManager.defaultManager removeItemAtPath:[self pathFor:trackId ext:ext] error:nil];
     }
 }
+
 - (void)removeLocal:(NSString *)trackId {
     if (!trackId.length) return;
-    NSString *p = [self fileFor:trackId];
-    if ([NSFileManager.defaultManager fileExistsAtPath:p]) [NSFileManager.defaultManager removeItemAtPath:p error:nil];
+    [self deleteFilesFor:trackId];
     [self notify];
 }
 
 - (NSURL *)localURL:(NSString *)trackId {
-    return [self hasLocal:trackId] ? [NSURL fileURLWithPath:[self fileFor:trackId]] : nil;
+    if (!trackId.length) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *ext in [self exts]) {
+        NSString *path = [self pathFor:trackId ext:ext];
+        NSString *format = [ADDownloader extForFile:path];
+        if (!format.length) continue;
+        if (![format isEqualToString:ext]) {
+            // 旧版可能把 MP3 存成 .m4a。迁移时保留已有的同格式文件。
+            NSString *corrected = [self pathFor:trackId ext:format];
+            if ([[ADDownloader extForFile:corrected] isEqualToString:format]) {
+                return [NSURL fileURLWithPath:corrected];
+            }
+            if ([fm fileExistsAtPath:corrected]) {
+                // 损坏的同名文件可由已识别出格式的旧文件原子替换。
+                if (rename(path.fileSystemRepresentation, corrected.fileSystemRepresentation) == 0) path = corrected;
+            } else if ([fm moveItemAtPath:path toPath:corrected error:nil]) {
+                path = corrected;
+            }
+        }
+        return [NSURL fileURLWithPath:path];
+    }
+    return nil;
 }
 
 - (void)markFailed:(NSString *)tid { if (tid.length) { [self.failedIds addObject:tid]; [self saveFailed]; } }
@@ -247,76 +253,128 @@
 - (BOOL)isFailed:(NSString *)tid { return tid.length && [self.failedIds containsObject:tid]; }
 - (double)fileSize:(NSString *)tid {
     if (!tid.length) return 0;
-    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:[self fileFor:tid] error:nil];
+    NSString *path = [self localURL:tid].path;
+    NSDictionary *a = path ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil] : nil;
     return a ? (double)a.fileSize : 0;
 }
 - (double)bytesForTask:(ADTask *)t { double sum = 0; for (ADTrack *x in t.tracks) sum += [self fileSize:x.trackId]; return sum; }
 - (NSInteger)localCountOf:(ADTask *)t { NSInteger n = 0; for (ADTrack *x in t.tracks) if ([self hasLocal:x.trackId]) n++; return n; }
-- (NSInteger)failedCountOf:(ADTask *)t { NSInteger n = 0; for (ADTrack *x in t.tracks) if (![self hasLocal:x.trackId] && [self isFailed:x.trackId]) n++; return n; }
+- (NSInteger)failedCountOf:(ADTask *)t { NSInteger n = 0; for (ADTrack *x in t.tracks) if ([self isFailed:x.trackId]) n++; return n; }
 
-// 停掉这个任务正在进行的请求（不改状态）
-- (BOOL)haltIfRunning:(ADTask *)t {
-    if (t != self.runningTask) return NO;
-    self.gen += 1;
-    [self.current cancel]; self.current = nil;
-    self.runningTask = nil; self.resolving = NO; self.currentTrackId = nil;
-    return YES;
-}
-- (void)recount:(ADTask *)t {
-    t.done = [self localCountOf:t];
-    t.failed = [self failedCountOf:t];
-    t.cursor = 0;                    // 从头扫，已存在的会被跳过
+- (BOOL)isRunning:(ADTask *)task {
+    return task && self.runningTask == task && task.state == ADTaskStateRunning;
 }
 
-- (void)removeTracks:(NSArray<NSString *> *)ids fromTask:(ADTask *)t {
-    if (!t || !ids.count) return;
-    BOOL active = (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued);
-    [self haltIfRunning:t];
-    NSSet *kill = [NSSet setWithArray:ids];
+- (void)stopRunningTask:(ADTask *)task keepResume:(BOOL)keepResume {
+    if (self.runningTask != task || !task) return;
+    self.generation += 1;
+    if (keepResume) [self captureResumeFor:self.currentTrackId task:self.current];
+    else [self.current cancel];
+    self.current = nil;
+    self.runningTask = nil;
+    self.resolving = NO;
+    self.waitCount = 0;
+    self.currentTrackId = nil;
+    self.currentWritten = self.currentExpected = 0;
+    [self endBG];
+}
+
+- (void)expireBackgroundTime {
+    ADTask *task = self.runningTask;
+    if (task) {
+        [self stopRunningTask:task keepResume:YES];
+        task.state = ADTaskStateInterrupted;
+        [self save];
+        [self notify];
+    } else [self endBG];
+}
+
+- (void)networkChanged:(nw_path_status_t)status {
+    self.networkUnavailable = status != nw_path_status_satisfied;
+    if (self.networkUnavailable) {
+        ADTask *task = self.runningTask;
+        if (task) {
+            [self stopRunningTask:task keepResume:YES];
+            task.state = ADTaskStateWaitingForNetwork;
+        }
+        for (ADTask *queued in _tasks) {
+            if (queued.state == ADTaskStateQueued) queued.state = ADTaskStateWaitingForNetwork;
+        }
+    } else {
+        for (ADTask *task in _tasks) {
+            if (task.state == ADTaskStateWaitingForNetwork) task.state = ADTaskStateQueued;
+        }
+        [self pump];
+    }
+    [self save];
+    [self notify];
+}
+
+- (void)resetTrack:(NSString *)trackId {
+    if (!trackId.length) return;
+    [self.failedIds removeObject:trackId];
+    [self.retryMap removeObjectForKey:trackId];
+    [self.resumeMap removeObjectForKey:trackId];
+    [self.resumeCaptures removeObjectForKey:trackId];
+}
+
+- (void)recount:(ADTask *)task {
+    task.done = [self localCountOf:task];
+    task.failed = [self failedCountOf:task];
+    task.cursor = 0;
+}
+
+- (void)removeTracks:(NSArray<NSString *> *)ids fromTask:(ADTask *)task {
+    if (![_tasks containsObject:task] || !ids.count) return;
+    BOOL active = task.state == ADTaskStateRunning || task.state == ADTaskStateQueued ||
+                  task.state == ADTaskStateWaitingForNetwork;
+    [self stopRunningTask:task keepResume:YES];
+    NSSet *removed = [NSSet setWithArray:ids];
+    NSMutableSet *replacements = [task.replacementTrackIds mutableCopy] ?: [NSMutableSet set];
     NSMutableArray *keep = [NSMutableArray array];
-    for (ADTrack *x in t.tracks) {
-        if ([kill containsObject:x.trackId]) {
-            [NSFileManager.defaultManager removeItemAtPath:[self fileFor:x.trackId] error:nil];
-            [self.failedIds removeObject:x.trackId];
-            [self.retryMap removeObjectForKey:x.trackId];
-            [self.resumeMap removeObjectForKey:x.trackId];
-        } else [keep addObject:x];
+    for (ADTrack *track in task.tracks) {
+        if ([removed containsObject:track.trackId]) {
+            [self deleteFilesFor:track.trackId];
+            [self resetTrack:track.trackId];
+            [replacements removeObject:track.trackId];
+        } else [keep addObject:track];
     }
-    [self saveFailed];
-    [self saveResumeMap];
-    if (!keep.count) { [_tasks removeObject:t]; [self save]; [self notify]; [self pump]; return; }
-    t.tracks = keep;
-    [self recount:t];
-    if (t.done >= (NSInteger)keep.count) t.state = ADTaskStateDone;
-    else if (active) t.state = ADTaskStateQueued;
-    else if (t.state == ADTaskStateDone) t.state = t.failed ? ADTaskStateFailed : ADTaskStatePaused;
-    [self save]; [self notify]; [self pump];
+    task.tracks = keep;
+    task.replacementTrackIds = replacements;
+    [self recount:task];
+    if (!keep.count) [_tasks removeObject:task];
+    else if (!task.failed && !replacements.count && task.done == (NSInteger)keep.count) task.state = ADTaskStateDone;
+    else if (active) task.state = ADTaskStateQueued;
+    else if (task.state == ADTaskStateDone) task.state = task.failed ? ADTaskStateFailed : ADTaskStatePaused;
+    [self saveFailed]; [self saveResumeMap]; [self save]; [self notify]; [self pump];
 }
 
-- (void)redownload:(NSArray<NSString *> *)ids inTask:(ADTask *)t {
-    if (!t || !ids.count) return;
-    [self haltIfRunning:t];
-    for (NSString *tid in ids) {
-        [NSFileManager.defaultManager removeItemAtPath:[self fileFor:tid] error:nil];
-        [self.failedIds removeObject:tid];
-        [self.retryMap removeObjectForKey:tid];
-        [self.resumeMap removeObjectForKey:tid];   // 明确重下：丢掉断点，从头来
+- (void)redownload:(NSArray<NSString *> *)ids inTask:(ADTask *)task {
+    if (![_tasks containsObject:task] || !ids.count) return;
+    [self stopRunningTask:task keepResume:YES];
+    NSSet *selected = [NSSet setWithArray:ids];
+    NSMutableSet *replacements = [task.replacementTrackIds mutableCopy] ?: [NSMutableSet set];
+    for (ADTrack *track in task.tracks) {
+        if (![selected containsObject:track.trackId]) continue;
+        [replacements addObject:track.trackId];
+        [self resetTrack:track.trackId];   // 明确重下时从头开始，保留旧音频。
     }
-    [self saveFailed];
-    [self saveResumeMap];
-    [self recount:t];
-    t.state = ADTaskStateQueued;
-    [self save]; [self notify]; [self pump];
+    task.replacementTrackIds = replacements;
+    [self recount:task];
+    task.state = ADTaskStateQueued;
+    [self saveFailed]; [self saveResumeMap]; [self save]; [self notify]; [self pump];
 }
 
-- (void)retryFailed:(ADTask *)t {
-    if (!t) return;
-    for (ADTrack *x in t.tracks) if (![self hasLocal:x.trackId]) { [self.failedIds removeObject:x.trackId]; [self.retryMap removeObjectForKey:x.trackId]; }
-    [self saveFailed];
-    BOOL running = (t == self.runningTask);
-    if (!running) [self recount:t]; else t.failed = 0;
-    if (t.done < (NSInteger)t.tracks.count && !running) t.state = ADTaskStateQueued;
-    [self save]; [self notify]; [self pump];
+- (void)retryFailed:(ADTask *)task {
+    if (![_tasks containsObject:task] || ![self failedCountOf:task]) return;
+    [self stopRunningTask:task keepResume:YES];
+    for (ADTrack *track in task.tracks) {
+        [self.failedIds removeObject:track.trackId];
+        [self.retryMap removeObjectForKey:track.trackId];
+    }
+    [self recount:task];
+    task.state = ADTaskStateQueued;
+    [self saveFailed]; [self save]; [self notify]; [self pump];
 }
 
 - (ADTask *)taskForAlbum:(NSString *)albumId {
@@ -333,8 +391,14 @@
         t.anchor = a.anchor; t.provider = a.provider;
         [_tasks insertObject:t atIndex:0];
     }
+    [self stopRunningTask:t keepResume:YES];
+    NSMutableSet *replacements = [NSMutableSet set];
+    for (ADTrack *track in tracks) {
+        if ([t.replacementTrackIds containsObject:track.trackId]) [replacements addObject:track.trackId];
+    }
+    t.replacementTrackIds = replacements;
     t.tracks = tracks;
-    t.done = 0; t.failed = 0; t.cursor = 0;
+    [self recount:t];
     t.state = ADTaskStateQueued;
     [self save];
     [self notify];
@@ -355,265 +419,328 @@
     for (ADTrack *x in list) if (![have containsObject:x.trackId]) { [merged addObject:x]; [have addObject:x.trackId]; added = YES; }
     if (!added) { [self notify]; return; }
     t.tracks = merged;
-    if (t.state == ADTaskStateDone || t.state == ADTaskStateFailed) t.state = ADTaskStateQueued;
+    if (t.state == ADTaskStateDone || t.state == ADTaskStateFailed) {
+        [self recount:t];
+        t.state = ADTaskStateQueued;
+    }
     [self save];
     [self notify];
     [self pump];
 }
 
-- (void)pauseTask:(ADTask *)t {
-    if (!t) return;
-    if (t == self.runningTask) {
-        self.gen += 1;
-        [self captureResumeFor:self.currentTrackId task:self.current];   // 留断点，恢复时续传
-        self.current = nil;
-        self.runningTask = nil;
-        self.resolving = NO;
-        self.currentTrackId = nil;
-    }
-    if (t.state != ADTaskStateDone) t.state = ADTaskStatePaused;
-    [self save]; [self notify];
-}
-- (void)resumeTask:(ADTask *)t {
-    if (!t || t.state == ADTaskStateDone) return;
-    t.state = ADTaskStateQueued;
-    [self save]; [self notify];
-    [self pump];
-}
-- (void)deleteTask:(ADTask *)t {
-    [self pauseTask:t];
-    for (ADTrack *x in t.tracks) [self.failedIds removeObject:x.trackId];
-    [self saveFailed];
-    for (ADTrack *tr in t.tracks) {
-        NSString *p = [self fileFor:tr.trackId];
-        if ([NSFileManager.defaultManager fileExistsAtPath:p]) [NSFileManager.defaultManager removeItemAtPath:p error:nil];
-        [self.resumeMap removeObjectForKey:tr.trackId];
-    }
-    [self saveResumeMap];
-    [_tasks removeObject:t];
-    [self save]; [self notify];
-    [self pump];
-}
-- (void)pauseAll {
-    for (ADTask *t in _tasks) if (t.state == ADTaskStateRunning || t.state == ADTaskStateQueued) t.state = ADTaskStatePaused;
-    self.gen += 1;
-    [self captureResumeFor:self.currentTrackId task:self.current];
-    self.current = nil; self.runningTask = nil; self.resolving = NO; self.currentTrackId = nil;
-    [self save]; [self notify];
-}
-- (void)resumeAll {
-    for (ADTask *t in _tasks) if (t.state == ADTaskStatePaused || t.state == ADTaskStateFailed) t.state = ADTaskStateQueued;
+- (void)pauseTask:(ADTask *)task {
+    if (![_tasks containsObject:task] || task.state == ADTaskStateDone) return;
+    [self stopRunningTask:task keepResume:YES];
+    task.state = ADTaskStatePaused;
     [self save]; [self notify]; [self pump];
 }
 
-- (void)pump {
-    if (self.runningTask) return;
-    ADTask *next = nil;
-    for (ADTask *t in _tasks) if (t.state == ADTaskStateQueued) { next = t; break; }
-    if (!next) return;
-    self.runningTask = next;
-    next.state = ADTaskStateRunning;
-    [self stepTask:next];
+- (void)resumeTask:(ADTask *)task {
+    if (![_tasks containsObject:task]) return;
+    if (task.state == ADTaskStateFailed) { [self retryFailed:task]; return; }
+    if (task.state == ADTaskStateDone || task.state == ADTaskStateRunning) return;
+    task.state = ADTaskStateQueued;
+    [self save]; [self notify]; [self pump];
 }
 
-- (void)stepTask:(ADTask *)t {
-    if (t.state == ADTaskStateRunning && !self.runningTask) self.runningTask = t;   // 被后台事件拉起时接上
-    if (t.state != ADTaskStateRunning) { self.runningTask = nil; [self endBG]; [self pump]; return; }
-    if (t.cursor >= (NSInteger)t.tracks.count) {
-        [self endBG];
-        self.currentTrackId = nil;
-        t.state = t.failed ? ADTaskStateFailed : ADTaskStateDone;
-        self.runningTask = nil;
-        [self save]; [self notify];
-        [self pump];
-        return;
+- (void)deleteTask:(ADTask *)task {
+    if (![_tasks containsObject:task]) return;
+    [self stopRunningTask:task keepResume:NO];
+    for (ADTrack *track in task.tracks) {
+        [self deleteFilesFor:track.trackId];
+        [self resetTrack:track.trackId];
     }
-    ADTrack *tr = t.tracks[t.cursor];
-    if ([self hasLocal:tr.trackId]) {
-        t.done += 1; t.cursor += 1;
-        [self save]; [self notify];
-        dispatch_async(dispatch_get_main_queue(), ^{ [self stepTask:t]; });
-        return;
+    [_tasks removeObject:task];
+    [self saveFailed]; [self saveResumeMap]; [self save]; [self notify]; [self pump];
+}
+
+- (void)pauseAll {
+    [self stopRunningTask:self.runningTask keepResume:YES];
+    for (ADTask *task in _tasks) {
+        if (task.state == ADTaskStateRunning || task.state == ADTaskStateQueued ||
+            task.state == ADTaskStateWaitingForNetwork) task.state = ADTaskStatePaused;
     }
-    if (self.resolving) return;
-    self.resolving = YES;
-    self.currentTrackId = tr.trackId;
-    self.currentWritten = 0; self.currentExpected = 0;
-    NSData *resumeData = tr.trackId.length ? self.resumeMap[tr.trackId] : nil;
-    if (resumeData.length) {
-        // 有断点直接续传，不必再取一次地址；断点只用一次，用掉即删（续传失败走既有重试，届时会重新取地址整集下）
-        [self.resumeMap removeObjectForKey:tr.trackId];
-        [self saveResumeMap];
-        self.resolving = NO;
-        self.current = [self.session downloadTaskWithResumeData:resumeData];
-        self.current.taskDescription = tr.trackId;
-        [self.current resume];
-        ADLogTag(@"DL", @"断点续传 第%ld/%lu集 %@", (long)t.cursor + 1, (unsigned long)t.tracks.count, tr.title ?: tr.trackId);
-        [self notify];
-        return;
-    }
-    NSInteger myGen = self.gen;
-    __weak typeof(self) w = self;
-    [[ADApi shared] playURLOf:tr done:^(NSString *url, NSDictionary *headers, NSString *err) {
-        __strong typeof(w) self = w; if (!self) return;
-        if (myGen != self.gen) return;                         // 期间被暂停/删除/重下过：作废
-        self.resolving = NO;
-        if (t.state != ADTaskStateRunning || self.runningTask != t) return;
-        if (!url) {
-            // 同一集最多重试 2 次，仍然失败才跳过
-            NSInteger tries = tr.trackId.length ? [self.retryMap[tr.trackId] integerValue] : 99;
-            if (tries < 2) {
-                if (tr.trackId.length) self.retryMap[tr.trackId] = @(tries + 1);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * (tries + 1) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self stepTask:t]; });
-                return;
+    [self save]; [self notify];
+}
+
+- (void)resumeAll {
+    for (ADTask *task in _tasks) {
+        if (task.state == ADTaskStateFailed) {
+            for (ADTrack *track in task.tracks) {
+                [self.failedIds removeObject:track.trackId];
+                [self.retryMap removeObjectForKey:track.trackId];
             }
-            [self.retryMap removeObjectForKey:tr.trackId];
-            [self markFailed:tr.trackId];
-            t.failed += 1; t.cursor += 1;
-            self.waitCount = 0;
-            [self save]; [self notify];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self stepTask:t]; });
+            [self recount:task];
+        }
+        if (task.state != ADTaskStateDone && task.state != ADTaskStateRunning) task.state = ADTaskStateQueued;
+    }
+    [self saveFailed]; [self save]; [self notify]; [self pump];
+}
+
+- (void)pump {
+    if (self.runningTask || UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
+    BOOL waiting = NO;
+    for (ADTask *task in _tasks) {
+        if (task.state != ADTaskStateQueued) continue;
+        if (self.networkUnavailable) {
+            task.state = ADTaskStateWaitingForNetwork;
+            waiting = YES;
+            continue;
+        }
+        self.runningTask = task;
+        task.state = ADTaskStateRunning;
+        [self save];
+        [self stepTask:task];
+        return;
+    }
+    if (waiting) { [self save]; [self notify]; }
+}
+
+- (NSString *)trackAtCursor:(ADTask *)task {
+    return task.cursor >= 0 && task.cursor < (NSInteger)task.tracks.count ? task.tracks[task.cursor].trackId : nil;
+}
+
+- (void)scheduleStepFor:(ADTask *)task delay:(NSTimeInterval)delay {
+    NSUInteger generation = self.generation;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (generation == self.generation) [self stepTask:task];
+    });
+}
+
+- (void)downloadFailedFor:(ADTask *)task trackId:(NSString *)trackId {
+    self.waitCount = 0;
+    NSInteger tries = trackId.length ? [self.retryMap[trackId] integerValue] : 2;
+    if (tries < 2) {
+        self.retryMap[trackId] = @(tries + 1);
+        [self scheduleStepFor:task delay:1.5 * (tries + 1)];
+    } else {
+        if (trackId.length) {
+            [self markFailed:trackId];
+            [self.retryMap removeObjectForKey:trackId];
+            [self.resumeMap removeObjectForKey:trackId];
+            [self saveResumeMap];
+        }
+        task.failed += 1;
+        task.cursor += 1;
+        [self save];
+        [self scheduleStepFor:task delay:0];
+    }
+    [self notify];
+}
+
+- (void)waitForNetwork:(ADTask *)task {
+    [self stopRunningTask:task keepResume:YES];
+    task.state = ADTaskStateWaitingForNetwork;
+    [self save]; [self notify]; [self pump];
+}
+
+- (void)stepTask:(ADTask *)task {
+    if (![self isRunning:task] || self.resolving || self.current) return;
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground &&
+        self.bgTask == UIBackgroundTaskInvalid) {
+        [self expireBackgroundTime];
+        return;
+    }
+
+    task.cursor = MAX(0, task.cursor);
+    while (task.cursor < (NSInteger)task.tracks.count) {
+        NSString *trackId = [self trackAtCursor:task];
+        if (trackId.length && ![self isFailed:trackId] &&
+            ([task.replacementTrackIds containsObject:trackId] || ![self localURL:trackId])) break;
+        task.cursor += 1;
+    }
+    if (task.cursor >= (NSInteger)task.tracks.count) {
+        [self stopRunningTask:task keepResume:NO];
+        task.done = [self localCountOf:task];
+        task.failed = [self failedCountOf:task];
+        task.state = task.failed ? ADTaskStateFailed : ADTaskStateDone;
+        [self save]; [self notify]; [self pump];
+        return;
+    }
+
+    ADTrack *track = task.tracks[task.cursor];
+    NSString *trackId = track.trackId;
+    self.currentTrackId = trackId;
+    self.currentWritten = self.currentExpected = 0;
+    if (self.networkUnavailable) { [self waitForNetwork:task]; return; }
+    if (self.resumeCaptures[trackId]) { [self notify]; return; }
+
+    NSData *data = self.resumeMap[trackId];
+    if (data.length) {
+        [self.resumeMap removeObjectForKey:trackId];
+        [self saveResumeMap];
+        self.current = [self.session downloadTaskWithResumeData:data];
+        if (self.current) {
+            self.current.taskDescription = trackId;
+            [self.current resume];
+            [self notify];
             return;
         }
-        if ([err isEqualToString:@"WAIT"]) {
-            self.waitCount += 1;
-            if (self.waitCount > 60) {   // 大约 2 分钟还没转码好，先跳过，别把整本书卡死
-                self.waitCount = 0;
-                [self markFailed:tr.trackId];
-                t.failed += 1; t.cursor += 1;
-                [self save]; [self notify];
-                [self stepTask:t];
-                return;
-            }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self stepTask:t]; });
+    }
+
+    self.resolving = YES;
+    NSUInteger generation = self.generation;
+    [self notify];
+    [[ADApi shared] playURLOf:track done:^(NSString *url, NSDictionary *headers, NSString *error) {
+        if (generation != self.generation || ![self isRunning:task] ||
+            ![[self trackAtCursor:task] isEqualToString:trackId]) return;
+        self.resolving = NO;
+        if (self.networkUnavailable || [error isEqualToString:@"网络未连接"]) {
+            [self waitForNetwork:task];
+            return;
+        }
+        NSURL *source = url.length ? [NSURL URLWithString:url] : nil;
+        NSString *scheme = source.scheme.lowercaseString;
+        if (!source.host.length || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"])) {
+            [self downloadFailedFor:task trackId:trackId];
+            return;
+        }
+        if ([error isEqualToString:@"WAIT"] && ++self.waitCount <= 60) {
+            [self scheduleStepFor:task delay:2];
+            return;
+        }
+        if ([error isEqualToString:@"WAIT"]) {
+            self.retryMap[trackId] = @2;
+            [self downloadFailedFor:task trackId:trackId];
             return;
         }
         self.waitCount = 0;
-        NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
-        [headers enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *s) {
-            if ([v isKindOfClass:NSString.class] && [v length]) [r setValue:v forHTTPHeaderField:k];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:source];
+        [headers enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+            if ([value isKindOfClass:NSString.class] && [value length]) [request setValue:value forHTTPHeaderField:key];
         }];
-        self.current = [self.session downloadTaskWithRequest:r];
-        self.current.taskDescription = tr.trackId;
+        self.current = [self.session downloadTaskWithRequest:request];
+        self.current.taskDescription = trackId;
         [self.current resume];
-        ADLogTag(@"DL", @"开始下载 第%ld/%lu集 %@ · 请求头 %lu 个", (long)t.cursor + 1, (unsigned long)t.tracks.count, tr.title ?: tr.trackId, (unsigned long)r.allHTTPHeaderFields.count);
         [self notify];
     }];
 }
 
-- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location {
-    [self beginBG];                                          // 马上要联网取下一集的地址,别在这之前被挂起
-    NSString *tid = task.taskDescription;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *e in [self exts]) [fm removeItemAtPath:[self pathFor:tid ext:e] error:nil];
-    NSString *ext = [ADDownloader extForFile:location.path];
-    if (!ext.length) {
-        NSString *ue = task.originalRequest.URL.pathExtension.lowercaseString;
-        ext = [[self exts] containsObject:ue] ? ue : @"mp3";
+- (BOOL)matchesDownload:(NSURLSessionTask *)download {
+    return download == self.current && [self isRunning:self.runningTask] &&
+           [download.taskDescription isEqualToString:self.currentTrackId] &&
+           [download.taskDescription isEqualToString:[self trackAtCursor:self.runningTask]];
+}
+
+- (BOOL)response:(NSHTTPURLResponse *)response matchesSize:(unsigned long long)size {
+    if (!size) return NO;
+    if (response.statusCode == 206) {
+        // 续传交给委托的文件必须是已拼好的整集，不能把仅剩的那段保存为完整文件。
+        NSString *range = [response valueForHTTPHeaderField:@"Content-Range"];
+        unsigned long long first = 0, last = 0, total = 0;
+        return range.length && sscanf(range.UTF8String, "bytes %llu-%llu/%llu", &first, &last, &total) == 3 &&
+               first <= last && last < total && last + 1 == total && total == size;
     }
-    NSString *dst = [self pathFor:tid ext:ext];
-    [fm copyItemAtPath:location.path toPath:dst error:nil];
-    NSDictionary *attr = [fm attributesOfItemAtPath:dst error:nil];
-    NSHTTPURLResponse *hr = [task.response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)task.response : nil;
-    BOOL badHTTP = hr && (hr.statusCode < 200 || hr.statusCode >= 300);   // 状态非 2xx，哪怕错误页够大也不能当成功
-    if ([attr fileSize] < 8000 || badHTTP) ADLogError(@"DL", @"✗ 下载无效 trackId=%@ %lluB · HTTP %ld · 类型 %@ · 声明长度 %lld(多半是服务端返回了错误页)", tid, [attr fileSize], (long)hr.statusCode, hr.MIMEType ?: @"?", task.countOfBytesExpectedToReceive);
-    else ADLogTag(@"DL", @"下载完成 trackId=%@ %.1fMB .%@", tid, [attr fileSize] / 1048576.0, ext);
-    // 文件没写成 / 太小 / 状态非 2xx（多半是服务端返回的错误页）就别当成功，交回重试
-    if (!attr || [attr fileSize] < 8000 || badHTTP) {
-        [fm removeItemAtPath:dst error:nil];
-        __weak typeof(self) w0 = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(w0) self = w0; if (!self) return;
-            ADTask *t0 = [self activeTask];
-            if (!t0 || t0.state != ADTaskStateRunning) { [self endBG]; return; }
-            NSInteger tries = tid.length ? [self.retryMap[tid] integerValue] : 99;
-            if (tries < 2) {
-                if (tid.length) self.retryMap[tid] = @(tries + 1);
-                self.current = nil;
-                [self save]; [self notify];
-                [self stepTask:t0];
-            } else {
-                if (tid.length) [self.retryMap removeObjectForKey:tid];
-                [self markFailed:tid];
-                t0.failed += 1; t0.cursor += 1;
-                self.current = nil;
-                [self save]; [self notify];
-                [self stepTask:t0];
-            }
-        });
-        return;
+    if (response.statusCode != 200) return NO;
+    NSString *encoding = [response valueForHTTPHeaderField:@"Content-Encoding"];
+    long long expected = response.expectedContentLength;
+    return expected < 0 || (encoding.length && [encoding caseInsensitiveCompare:@"identity"] != NSOrderedSame) ||
+           (unsigned long long)expected == size;
+}
+
+- (BOOL)canReadAudio:(NSURL *)url error:(NSError **)error {
+    AVAudioFile *file = [[AVAudioFile alloc] initForReading:url error:error];
+    if (!file || file.length <= 0) return NO;
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:1024];
+    return buffer && [file readIntoBuffer:buffer error:error] && buffer.frameLength > 0;
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)download didFinishDownloadingToURL:(NSURL *)location {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSHTTPURLResponse *response = [download.response isKindOfClass:NSHTTPURLResponse.class] ? (id)download.response : nil;
+    NSDictionary *attributes = [fm attributesOfItemAtPath:location.path error:nil];
+    NSString *format = [self response:response matchesSize:attributes.fileSize] ? [ADDownloader extForFile:location.path] : nil;
+    NSURL *staged = nil;
+    if (format.length) {
+        // URLSession 的临时文件只在这个回调内有效。暂存到目标目录，保证最终 rename 同卷。
+        NSString *name = [NSString stringWithFormat:@".download-%@.%@", NSUUID.UUID.UUIDString, format];
+        NSURL *candidate = [NSURL fileURLWithPath:[[self audioDir] stringByAppendingPathComponent:name]];
+        NSError *error = nil;
+        if ([fm copyItemAtURL:location toURL:candidate error:&error] && [self canReadAudio:candidate error:&error]) {
+            staged = candidate;
+        } else {
+            [fm removeItemAtURL:candidate error:nil];
+            ADLogWarn(@"DL", @"暂存或音频验证失败 %@：%@", download.taskDescription, error.localizedDescription ?: @"无法读取音频帧");
+        }
     }
-    if (tid.length) [self.retryMap removeObjectForKey:tid];
-    if (tid.length && self.resumeMap[tid]) { [self.resumeMap removeObjectForKey:tid]; [self saveResumeMap]; }   // 成功了，断点作废
-    self.waitCount = 0;
-    __weak typeof(self) w = self;
+
     dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(w) self = w; if (!self) return;
-        ADTask *t = [self activeTask];                       // 被后台事件拉起时 runningTask 还是空的
-        if (t) {
-            ADTrack *cur = (t.cursor < (NSInteger)t.tracks.count) ? t.tracks[t.cursor] : nil;
-            if (cur && [cur.trackId isEqualToString:tid]) { t.done += 1; t.cursor += 1; }
-            else ADLogWarn(@"DL", @"完成的这集(%@)不是当前游标那集,只落盘不计数", tid);
-        } else [self endBG];
-        if (tid.length && [self.failedIds containsObject:tid]) { [self.failedIds removeObject:tid]; [self saveFailed]; }
-        self.currentTrackId = nil; self.currentWritten = 0; self.currentExpected = 0;
+        if (![self matchesDownload:download]) {
+            if (staged) [fm removeItemAtURL:staged error:nil];
+            return;
+        }
+        ADTask *task = self.runningTask;
+        NSString *trackId = download.taskDescription;
         self.current = nil;
+        if (!staged) {
+            ADLogWarn(@"DL", @"下载响应无效 %@：HTTP %ld，%llu 字节，%@", trackId,
+                      (long)response.statusCode, attributes.fileSize, response.MIMEType ?: @"");
+            [self downloadFailedFor:task trackId:trackId];
+            return;
+        }
+
+        BOOL hadLocal = [self hasLocal:trackId];
+        NSString *destination = [self pathFor:trackId ext:format];
+        if (rename(staged.path.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
+            int code = errno;
+            [fm removeItemAtURL:staged error:nil];
+            ADLogError(@"DL", @"替换音频文件失败 %@：errno %d", trackId, code);
+            [self downloadFailedFor:task trackId:trackId];
+            return;
+        }
+
+        for (NSString *ext in [self exts]) {
+            if (![ext isEqualToString:format]) [fm removeItemAtPath:[self pathFor:trackId ext:ext] error:nil];
+        }
+        NSMutableSet *replacements = [task.replacementTrackIds mutableCopy];
+        [replacements removeObject:trackId];
+        task.replacementTrackIds = replacements;
+        [self resetTrack:trackId];
+        [self saveFailed];
+        [self saveResumeMap];
+        self.currentTrackId = nil;
+        self.currentWritten = self.currentExpected = 0;
+        task.cursor += 1;
+        if (!hadLocal) task.done += 1;
         [self save]; [self notify];
-        if (t) [self stepTask:t];
+        [self stepTask:task];
     });
 }
 
-- (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    if (!error || error.code == NSURLErrorCancelled) return;   // 暂停/删除时主动取消，不算失败
-    // 系统在错误里给了断点数据就存下来，下面重试时 stepTask 会优先续传而不是整集重下
-    NSData *rd = error.userInfo[NSURLSessionDownloadTaskResumeData];
-    NSString *etid = task.taskDescription;
-    if (rd.length && etid.length && ![self hasLocal:etid]) { self.resumeMap[etid] = rd; [self saveResumeMap]; }
-    ADLogError(@"DL", @"✗ 下载出错 trackId=%@ %@ (code %ld)", task.taskDescription, error.localizedDescription, (long)error.code);
-    [self beginBG];
-    __weak typeof(self) w = self;
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)download didCompleteWithError:(NSError *)error {
+    if (!error) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        __strong typeof(w) self = w; if (!self) return;
-        ADTask *t = [self activeTask];
-        if (!t || t.state != ADTaskStateRunning) [self endBG];
-        if (t && t.state == ADTaskStateRunning) {
-            NSString *tid = task.taskDescription;
-            NSInteger tries = tid.length ? [self.retryMap[tid] integerValue] : 99;
-            self.current = nil;
-            if (tries < 2) {
-                // 同一集重下（cursor 不动）
-                if (tid.length) self.retryMap[tid] = @(tries + 1);
-                [self notify];
-                [self stepTask:t];
-                return;
-            }
-            if (tid.length) [self.retryMap removeObjectForKey:tid];
-            [self markFailed:tid];
-            t.failed += 1; t.cursor += 1;
-            [self save]; [self notify];
-            [self stepTask:t];
+        if (![self matchesDownload:download]) return;
+        ADTask *task = self.runningTask;
+        NSString *trackId = download.taskDescription;
+        self.current = nil;
+        NSData *data = error.userInfo[NSURLSessionDownloadTaskResumeData];
+        if (data.length) {
+            self.resumeMap[trackId] = data;
+            [self saveResumeMap];
+        }
+        ADLogWarn(@"DL", @"下载中断 %@：%@", trackId, error.localizedDescription);
+        if (self.networkUnavailable ||
+            ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorNotConnectedToInternet)) {
+            [self waitForNetwork:task];
+        } else {
+            [self downloadFailedFor:task trackId:trackId];
         }
     });
 }
 
-// 系统因后台下载事件唤醒我们、且这批事件都已交付完:通知系统可以重新挂起(下一集的联网由 bgTask 撑着)
-- (void)URLSessionDidFinishEventsForBackgroundURLSession:(NSURLSession *)session {
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)download didWriteData:(int64_t)written
+ totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)expected {
     dispatch_async(dispatch_get_main_queue(), ^{
-        void (^h)(void) = self.bgCompletion;
-        self.bgCompletion = nil;
-        ADLogTag(@"DL", @"后台下载事件处理完毕");
-        if (h) h();
+        if (![self matchesDownload:download]) return;
+        self.runningTask.bytes = (double)total;
+        self.currentWritten = (double)total;
+        self.currentExpected = (double)expected;
+        CFTimeInterval now = CACurrentMediaTime();
+        if (now - self.lastProgressUpdate >= 0.4) {
+            self.lastProgressUpdate = now;
+            [self notify];
+        }
     });
-}
-
-- (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)task didWriteData:(int64_t)written totalBytesWritten:(int64_t)total totalBytesExpectedToWrite:(int64_t)expected {
-    self.runningTask.bytes = (double)total;
-    if ([task.taskDescription isEqualToString:self.currentTrackId]) { self.currentWritten = (double)total; self.currentExpected = (double)expected; }
-    static NSDate *last; static dispatch_once_t once;
-    dispatch_once(&once, ^{ last = [NSDate date]; });
-    if ([[NSDate date] timeIntervalSinceDate:last] > 0.4) {
-        last = [NSDate date];
-        dispatch_async(dispatch_get_main_queue(), ^{ [self notify]; });
-    }
 }
 @end

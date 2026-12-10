@@ -543,8 +543,17 @@ static void ADAlbumProgress(ADAlbum *a, NSInteger *listened, NSInteger *total, d
 }
 
 - (void)collectionView:(UICollectionView *)cv didSelectItemAtIndexPath:(NSIndexPath *)ip {
+    ADAlbum *album = self.items[ip.item];
+    if (self.filter == 4) {
+        ADTask *task = [[ADDownloader shared] taskForAlbum:album.albumId];
+        if (!task) return;
+        ADDownloadDetailController *downloads = [ADDownloadDetailController new];
+        downloads.task = task;
+        [self.navigationController pushViewController:downloads animated:YES];
+        return;
+    }
     ADAlbumController *vc = [ADAlbumController new];
-    vc.album = self.items[ip.item];
+    vc.album = album;
     [self.navigationController pushViewController:vc animated:YES];
 }
 @end

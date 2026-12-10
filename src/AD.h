@@ -166,20 +166,21 @@ typedef NS_ENUM(NSInteger, ADTaskState) {
     ADTaskStateRunning,
     ADTaskStatePaused,
     ADTaskStateDone,
-    ADTaskStateFailed
+    ADTaskStateFailed,
+    ADTaskStateWaitingForNetwork,
+    ADTaskStateInterrupted
 };
 
 @interface ADTask : NSObject <NSCoding, NSSecureCoding>
 @property (nonatomic, copy) NSString *albumId, *title, *cover, *anchor, *provider;
 @property (nonatomic, strong) NSArray<ADTrack *> *tracks;
+@property (nonatomic, copy) NSSet<NSString *> *replacementTrackIds;
 @property (nonatomic, assign) NSInteger done, failed, state, cursor;
 @property (nonatomic, assign) double bytes;
 @end
 
 @interface ADDownloader : NSObject
 + (instancetype)shared;
-// 系统因后台下载事件唤醒应用时交给我们的完成回调:全部事件处理完再调用,系统才会重新挂起应用
-@property (nonatomic, copy, nullable) void (^bgCompletion)(void);
 - (NSArray<ADTask *> *)tasks;
 - (nullable ADTask *)taskForAlbum:(NSString *)albumId;
 - (void)addAlbum:(ADAlbum *)a tracks:(NSArray<ADTrack *> *)tracks;
@@ -202,7 +203,7 @@ typedef NS_ENUM(NSInteger, ADTaskState) {
 - (NSInteger)localCountOf:(ADTask *)t;
 - (NSInteger)failedCountOf:(ADTask *)t;
 - (void)removeTracks:(NSArray<NSString *> *)ids fromTask:(ADTask *)t;   // 删文件并从任务移除
-- (void)redownload:(NSArray<NSString *> *)ids inTask:(ADTask *)t;       // 删文件后重新排队
+- (void)redownload:(NSArray<NSString *> *)ids inTask:(ADTask *)t;       // 保留旧文件并重新排队
 - (void)retryFailed:(ADTask *)t;
 @end
 

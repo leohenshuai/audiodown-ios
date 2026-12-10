@@ -329,7 +329,20 @@
 
 // 上次听到哪：优先看播放器当前队列，其次本地记录
 - (NSDictionary *)resumeInfo {
-    return [[ADStore shared] lastInfoOf:self.album.albumId];
+    ADStore *store = [ADStore shared];
+    NSDictionary *info = [store lastInfoOf:self.album.albumId];
+    if ([info[@"trackId"] length]) return info;
+    NSString *trackId = [store lastTrackOf:self.album.albumId];
+    if (!trackId.length) return info;
+    ADTask *task = [[ADDownloader shared] taskForAlbum:self.album.albumId];
+    NSInteger index = [info[@"index"] integerValue];
+    for (ADTrack *track in task.tracks) {
+        if ([track.trackId isEqualToString:trackId] && track.index > 0) {
+            index = track.index - 1;
+            break;
+        }
+    }
+    return @{@"trackId": trackId, @"index": @(index), @"seconds": @([store positionFor:trackId])};
 }
 
 - (void)updateBackdrop {
@@ -475,7 +488,9 @@
     if (self.pendingDownloadAll) t2 = [NSString stringWithFormat:@"取目录\n%ld/%ld", (long)self.tracks.count, (long)MAX(self.total, (NSInteger)self.tracks.count)];
     else if (task) {
         if (task.state == ADTaskStateDone) { t2 = @"已缓存"; tc = [ADUtil brand]; }
-        else if (task.state == ADTaskStatePaused) t2 = [NSString stringWithFormat:@"暂停\n%ld/%ld", (long)task.done, (long)task.tracks.count];
+        else if (task.state == ADTaskStatePaused || task.state == ADTaskStateInterrupted) t2 = @"继续缓存";
+        else if (task.state == ADTaskStateWaitingForNetwork) t2 = @"等待网络";
+        else if (task.state == ADTaskStateFailed) t2 = @"重试失败项";
         else t2 = [NSString stringWithFormat:@"缓存中\n%ld/%ld", (long)task.done, (long)task.tracks.count];
     } else t2 = @"";
     if (t2.length) {
@@ -512,7 +527,16 @@
     if (found >= 0) { [p playAlbum:self.album tracks:self.tracks at:found]; }
     else if (tid.length) { [p openAlbum:self.album trackId:tid index:[info[@"index"] integerValue] seconds:[info[@"seconds"] doubleValue] autoPlay:YES]; }
     else if (self.tracks.count) { [p playAlbum:self.album tracks:self.tracks at:0]; }
-    else return;
+    else {
+        ADDownloader *downloader = [ADDownloader shared];
+        ADTask *task = [downloader taskForAlbum:self.album.albumId];
+        ADTrack *first = nil;
+        for (ADTrack *track in task.tracks) {
+            if ([downloader hasLocal:track.trackId]) { first = track; break; }
+        }
+        if (!first) return;
+        [p openAlbum:self.album trackId:first.trackId index:MAX(0, first.index - 1) seconds:0 autoPlay:YES];
+    }
     [self presentViewController:[ADPlayerController new] animated:YES completion:nil];
 }
 
@@ -1057,15 +1081,21 @@
     [ADHaptic tap];
     ADTask *task = [[ADDownloader shared] taskForAlbum:self.album.albumId];
     // 正在下载或已暂停：点圆钮直接暂停/继续，长按或再点“下载”分段仍可追加
-    if (task && (task.state == ADTaskStateRunning || task.state == ADTaskStatePaused) && !self.pendingDownloadAll) { [self downloadAll]; return; }
+    if (task && task.state != ADTaskStateDone && !self.pendingDownloadAll) { [self downloadAll]; return; }
     if (!self.tracks.count) return;
     [ADDLSheet presentFrom:self album:self.album tracks:[self.tracks copy] total:MAX(self.total, (NSInteger)self.tracks.count)];
 }
 
 - (void)downloadAll {
     ADTask *task = [[ADDownloader shared] taskForAlbum:self.album.albumId];
-    if (task && task.state == ADTaskStateRunning) { [[ADDownloader shared] pauseTask:task]; [self fillHeader]; return; }
-    if (task && task.state == ADTaskStatePaused) { [[ADDownloader shared] resumeTask:task]; [self fillHeader]; return; }
+    if (task && task.state != ADTaskStateDone) {
+        ADDownloader *downloader = [ADDownloader shared];
+        if (task.state == ADTaskStateRunning || task.state == ADTaskStateQueued ||
+            task.state == ADTaskStateWaitingForNetwork) [downloader pauseTask:task];
+        else [downloader resumeTask:task];
+        [self fillHeader];
+        return;
+    }
     if (!self.tracks.count) return;
     // 目录没拉全时先拉全，否则「缓存整本」只会缓存已经看到的这几十集
     if (self.hasMore) {
