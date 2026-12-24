@@ -172,7 +172,7 @@
         [[ADApi shared] search:self.keywords[i] page:pg done:^(NSArray<ADAlbum *> *list, BOOL more, BOOL cached, NSString *err) {
             // cachedGET 可能先回缓存再回网络:只要第一次有数据的结果
             if (got) return;
-            if (cached && !list.count) return;
+            if (cached && !list.count && !err.length) return;
             got = YES;
             bucket[i] = list ?: @[];
             if (more) anyMore = 1;

@@ -126,7 +126,7 @@ static void ADCacheSet(NSString *key, id json) {
     void (^finish)(id, NSString *) = ^(id json, NSString *err) {
         if (!err && json) { cb(json, NO, nil); return; }
         if (!cached) cb(nil, NO, err);
-        else cb(cached, YES, err);   // 有缓存时把错误一并带回去，界面可提示离线
+        else cb(cached, YES, err ?: @"服务器返回异常");   // 这是最后一次回调，err 必须非空
     };
     @synchronized (inflight) {
         NSMutableArray *waiters = inflight[key];

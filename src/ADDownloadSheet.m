@@ -137,7 +137,7 @@
     __weak typeof(self) w = self;
     [[ADApi shared] tracksOf:self.album.albumId page:page done:^(NSArray<ADTrack *> *list, NSInteger total, BOOL cached, NSString *err) {
         __strong typeof(w) self = w; if (!self || self.closed || fired) return;
-        if (cached && !list.count) return;
+        if (cached && !list.count && !err.length) return;
         if (err.length && !list.count) {
             fired = YES;
             if (tries < 2) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [w fillPage:page tries:tries + 1]; });

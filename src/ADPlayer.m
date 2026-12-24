@@ -84,7 +84,7 @@
     [[ADApi shared] tracksOf:albumId page:page done:^(NSArray<ADTrack *> *list, NSInteger total, BOOL cached, NSString *err) {
         __strong typeof(w) self = w; if (!self) return;
         if (!self.album || ![self.album.albumId isEqualToString:albumId]) { self.filling = NO; return; }
-        if (cached) return;                       // 缓存那条由专辑页处理，这里只认网络结果
+        if (cached && !err.length) return;        // 缓存那条由专辑页处理;网络失败要往下走重试/复位
         if (err.length) {
             if (tries < 2) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -122,7 +122,7 @@
     [[ADApi shared] tracksOf:albumId page:page done:^(NSArray<ADTrack *> *list, NSInteger total, BOOL cached, NSString *err) {
         __strong typeof(w) self = w; if (!self || fired) return;
         if (err.length && !list.count) {
-            if (cached) return;
+            if (cached && !err.length) return;
             fired = YES;
             if (tries < 2) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -131,7 +131,7 @@
             } else done(acc.count ? acc : nil);
             return;
         }
-        if (!list.count) { if (cached) return; fired = YES; done(acc.count ? acc : nil); return; }
+        if (!list.count) { if (cached && !err.length) return; fired = YES; done(acc.count ? acc : nil); return; }
         fired = YES;
         [acc addObjectsFromArray:list];
         if (page >= lastPage || list.count < 50) done(acc);
@@ -569,7 +569,7 @@
             [[ADApi shared] tracksOf:albumId page:pg pageSize:size done:^(NSArray<ADTrack *> *list, NSInteger total2, BOOL cached, NSString *err) {
                 BOOL ok = [list isKindOfClass:NSArray.class] && list.count > 0;
                 if (got) return;                       // 这一页已经采纳过一次
-                if (!ok && cached) return;             // 先到的空缓存:等网络那条
+                if (!ok && cached && !err.length) return;   // 先到的空缓存:等网络那条;带 err 是最终结果,必须放行去 signal
                 got = YES;
                 if (ok) { @synchronized (slots) { slots[pg - 1] = list; anyOK = YES; } }
                 dispatch_semaphore_signal(sem);
@@ -623,7 +623,7 @@
     __weak typeof(self) w = self;
     [[ADApi shared] tracksOf:albumId page:page pageSize:size done:^(NSArray<ADTrack *> *list, NSInteger total, BOOL cached, NSString *err) {
         __strong typeof(w) self = w; if (!self) return;
-        if (!list.count) { if (cached) return; self.catalogFilling = NO; return; }
+        if (!list.count) { if (cached && !err.length) return; self.catalogFilling = NO; return; }
         if (!self.album || ![self.album.albumId isEqualToString:albumId]) { self.catalogFilling = NO; return; }
         NSMutableArray *merged = [self.tracks mutableCopy] ?: [NSMutableArray array];
         NSMutableSet *have = [NSMutableSet set];
